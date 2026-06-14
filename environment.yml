@@ -1,0 +1,77 @@
+name: GlassCrewAgent
+channels:
+  - conda-forge
+  - pytorch
+  - defaults
+
+dependencies:
+  # ===========================================================================
+  # Python
+  # ===========================================================================
+  - python >=3.12
+
+  # ===========================================================================
+  # Core Framework — CrewAI multi-agent orchestration
+  # ===========================================================================
+  - pip
+  - pyyaml
+
+  # ===========================================================================
+  # Scientific Computing
+  # ===========================================================================
+  - numpy
+  - scipy
+  - matplotlib
+  - pandas
+  - h5py
+
+  # ===========================================================================
+  # FDTD Simulation (conda-forge only)
+  # ===========================================================================
+  - pymeep
+
+  # ===========================================================================
+  # Network & SSH
+  # ===========================================================================
+  - requests
+  - paramiko
+
+  # ===========================================================================
+  # pip-only packages
+  # ===========================================================================
+  - pip:
+      # --- Core AI Framework ---
+      - crewai ==1.*
+      - python-dotenv
+      - litellm                     # LLM abstraction layer (CrewAI LLM integration)
+      - openai                      # API client for DeepSeek/Qwen compatible endpoints
+
+      # --- Web UI ---
+      - flask
+      - flask-cors
+
+      # --- ML / CVAE Model ---
+      - torch
+      - joblib
+      - sentence-transformers
+
+      # --- Vector Database & Knowledge Retrieval ---
+      - qdrant-client
+      - chromadb
+
+      # --- Materials Science ---
+      - mp-api                      # Materials Project API client
+      - pymatgen                    # Python Materials Genomics
+
+      # --- Document Processing ---
+      - pymupdf                     # PDF reading (import fitz)
+      - feedparser                  # arXiv RSS feed parsing
+
+      # --- Testing ---
+      - pytest
+
+      # --- Utilities ---
+      - pdfplumber                  # Alternative PDF parsing
+      - pydantic-settings           # Environment settings management
+      - bcrypt
+      - cryptography
