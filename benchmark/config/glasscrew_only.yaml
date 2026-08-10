@@ -1,0 +1,4 @@
+models:
+  - id: glasscrewagent-full
+    kind: glasscrew
+    enabled: true

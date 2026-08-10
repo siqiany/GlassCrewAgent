@@ -13,6 +13,8 @@ interaction, not VASP input generation or result analysis.
 """
 
 import os
+import re
+import shlex
 import time
 import hmac
 import hashlib
@@ -28,6 +30,98 @@ from crewai.tools import tool
 _ssh_client = None
 _sftp_client = None
 
+
+class VaspPlatformError(RuntimeError):
+    """Base error for actionable VASP platform failures."""
+
+
+class UnsupportedConnectionModeError(VaspPlatformError):
+    """Raised when a configured connection mode is not supported."""
+
+
+def _connection_mode() -> str:
+    mode = os.environ.get("VASP_CONNECTION_MODE", "ssh").strip().lower()
+    if mode == "api":
+        raise UnsupportedConnectionModeError(
+            "VASP API mode is currently unsupported/deprecated because its SCNet "
+            "endpoint and AK/SK protocol cannot be reliably verified. Set "
+            "VASP_CONNECTION_MODE=ssh. No automatic fallback was attempted."
+        )
+    if mode != "ssh":
+        raise UnsupportedConnectionModeError(
+            f"Unsupported VASP_CONNECTION_MODE={mode!r}; use VASP_CONNECTION_MODE=ssh."
+        )
+    return mode
+
+
+def _run_remote(ssh, command: str, timeout: int = 30) -> Tuple[str, str]:
+    """Run a non-compute remote command and require a zero exit status."""
+    try:
+        _, stdout, stderr = ssh.exec_command(command, timeout=timeout)
+        exit_code = stdout.channel.recv_exit_status()
+        out = stdout.read().decode("utf-8", errors="replace")
+        err = stderr.read().decode("utf-8", errors="replace")
+    except TimeoutError as exc:
+        raise VaspPlatformError(f"Remote command timed out after {timeout}s") from exc
+    except Exception as exc:
+        raise VaspPlatformError(f"Remote command failed: {type(exc).__name__}: {exc}") from exc
+    if exit_code != 0:
+        detail = err.strip() or out.strip() or "no diagnostic output"
+        raise VaspPlatformError(f"Remote command exited with status {exit_code}: {detail}")
+    return out, err
+
+
+def _resolve_remote_path(ssh, path: str, username: str) -> str:
+    """Resolve a job path below the authenticated SCNet home without SFTP '~'."""
+    if not path or "\x00" in path:
+        raise VaspPlatformError("Remote path is empty or invalid")
+    home_out, _ = _run_remote(ssh, "printf '%s\\n' \"$HOME\"")
+    home = home_out.strip().rstrip("/")
+    expected = f"/public/home/{username}"
+    if not home.startswith("/"):
+        raise VaspPlatformError(f"Remote HOME is not absolute: {home!r}")
+    if home != expected:
+        raise VaspPlatformError(
+            f"Unexpected SCNet HOME {home!r}; expected {expected!r} for authenticated user"
+        )
+    candidate = os.path.join(home, path[2:]) if path == "~" or path.startswith("~/") else path
+    normalized = os.path.normpath(candidate)
+    if normalized != home and not normalized.startswith(home + "/"):
+        raise VaspPlatformError(f"Remote path escapes user home: {path!r}")
+    return normalized
+
+
+def _validate_local_inputs(local_input_dir: str) -> None:
+    if not os.path.isdir(local_input_dir):
+        raise VaspPlatformError(f"Local input directory not found: {local_input_dir}")
+    required = ("POSCAR", "INCAR", "KPOINTS", "POTCAR", "vasp.slurm")
+    missing = [name for name in required if not os.path.isfile(os.path.join(local_input_dir, name))]
+    empty = [name for name in required if os.path.isfile(os.path.join(local_input_dir, name)) and os.path.getsize(os.path.join(local_input_dir, name)) == 0]
+    if missing or empty:
+        raise VaspPlatformError(f"Invalid VASP inputs; missing={missing}, empty={empty}")
+    poscar_path = os.path.join(local_input_dir, "POSCAR")
+    potcar_path = os.path.join(local_input_dir, "POTCAR")
+    try:
+        from pymatgen.io.vasp import Poscar, Potcar
+        poscar_symbols = list(Poscar.from_file(poscar_path).site_symbols)
+        potcar_symbols = [item.element for item in Potcar.from_file(potcar_path)]
+    except Exception:
+        # Licensed POTCAR test doubles may not contain full datasets; extract TITEL safely.
+        with open(poscar_path, encoding="utf-8", errors="replace") as handle:
+            lines = [line.strip() for line in handle.readlines()]
+        poscar_symbols = lines[5].split() if len(lines) > 5 and any(c.isalpha() for c in lines[5]) else []
+        with open(potcar_path, encoding="utf-8", errors="replace") as handle:
+            titles = re.findall(r"TITEL\s*=\s*[^\n]*?\b([A-Z][a-z]?)\b", handle.read())
+        potcar_symbols = titles
+    if not poscar_symbols:
+        raise VaspPlatformError("POSCAR element order could not be determined")
+    if not potcar_symbols:
+        raise VaspPlatformError("POTCAR element order could not be determined; refusing ambiguous pseudopotentials")
+    if poscar_symbols != potcar_symbols:
+        raise VaspPlatformError(
+            f"POTCAR/POSCAR element order mismatch: POSCAR={poscar_symbols}, POTCAR={potcar_symbols}"
+        )
+
 # =============================================================================
 # Supercomputing Internet Official API Implementation (AK/SK Authentication)
 # =============================================================================
@@ -42,7 +136,7 @@ _api_job_manager_id: Optional[str] = None
 
 def _get_api_connection_mode() -> str:
     """Get connection mode from environment variable: 'ssh' or 'api'"""
-    return os.environ.get("VASP_CONNECTION_MODE", "ssh")
+    return os.environ.get("VASP_CONNECTION_MODE", "ssh").strip().lower()
 
 
 def _api_calculate_signature(params: Dict[str, Any], secret_key: str) -> str:
@@ -569,36 +663,50 @@ def _get_ssh() -> Tuple[Optional[paramiko.SSHClient], Optional[paramiko.SFTPClie
             _ssh_client = None
             _sftp_client = None
 
-    host = os.environ.get("SUPERCOMPUTING_HOST", "login.scnet.cn")
+    _connection_mode()
+    host = os.environ.get("SUPERCOMPUTING_HOST", "login.scnet.cn").strip()
     username = os.environ.get("SUPERCOMPUTING_USERNAME", "")
-    port = int(os.environ.get("SUPERCOMPUTING_PORT", "65023"))
+    try:
+        port = int(os.environ.get("SUPERCOMPUTING_PORT", "65023"))
+    except ValueError as exc:
+        raise VaspPlatformError("SUPERCOMPUTING_PORT must be an integer") from exc
     key_path = os.environ.get("SUPERCOMPUTING_PRIVATE_KEY_PATH", os.path.expanduser("~/.ssh/id_rsa"))
 
     if not username:
-        return None, None
+        raise VaspPlatformError("Missing required SSH setting: SUPERCOMPUTING_USERNAME")
 
     key_path = os.path.expanduser(key_path)
     if not os.path.exists(key_path):
-        print(f"Error: SSH private key not found at {key_path}")
-        return None, None
+        raise VaspPlatformError(f"SSH private key not found: {key_path}")
+    if not os.access(key_path, os.R_OK):
+        raise VaspPlatformError(f"SSH private key is not readable: {key_path}")
 
     try:
         ssh = paramiko.SSHClient()
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        ssh.load_system_host_keys()
+        if os.environ.get("VASP_SSH_ACCEPT_NEW_HOST_KEYS", "false").lower() == "true":
+            ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        else:
+            ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
         ssh.connect(
             hostname=host,
             username=username,
             key_filename=key_path,
             port=port,
-            timeout=30
+            timeout=30,
+            auth_timeout=30,
+            banner_timeout=30,
+            allow_agent=False,
+            look_for_keys=False,
         )
         sftp = ssh.open_sftp()
         _ssh_client = ssh
         _sftp_client = sftp
         return ssh, sftp
-    except Exception as e:
-        print(f"SSH connection error: {str(e)}")
-        return None, None
+    except paramiko.AuthenticationException as exc:
+        raise VaspPlatformError(f"SSH authentication failed for {username}@{host}:{port}") from exc
+    except (paramiko.SSHException, OSError) as exc:
+        raise VaspPlatformError(f"SSH network/transport failure to {host}:{port}: {exc}") from exc
 
 
 # =============================================================================
@@ -642,7 +750,10 @@ def test_connection() -> str:
     Returns:
         Connection status and basic information
     """
-    mode = _get_api_connection_mode()
+    try:
+        mode = _connection_mode()
+    except VaspPlatformError as exc:
+        return f"Error: {exc}"
 
     if mode == "api":
         # Test API authentication
@@ -667,11 +778,8 @@ def test_connection() -> str:
         return summary
 
     else:  # ssh mode
-        ssh, sftp = _get_ssh()
-        if ssh is None:
-            return "Error: Could not establish SSH connection. Check your environment configuration (SUPERCOMPUTING_HOST, SUPERCOMPUTING_USERNAME, SUPERCOMPUTING_PRIVATE_KEY_PATH)."
-
         try:
+            ssh, _ = _get_ssh()
             stdin, stdout, stderr = ssh.exec_command("hostname && whoami && sinfo -s")
             exit_code = stdout.channel.recv_exit_status()
             result = stdout.read().decode()
@@ -693,45 +801,7 @@ def test_ssh_connection() -> str:
     """
     # Access the underlying function via .func attribute (CrewAI Tool convention)
     # This avoids "Tool object is not callable" error when one tool calls another
-    if hasattr(test_connection, 'func'):
-        return test_connection.func()
-    # Fallback for different versions of CrewAI
-    try:
-        return test_connection()
-    except TypeError:
-        # If direct call fails, use the internal function
-        mode = _get_api_connection_mode()
-        if mode == "api":
-            token, hpc_urls, efile_urls, err = _api_get_token()
-            if err:
-                return f"❌ API connection failed: {err}"
-            queues, err = _api_list_queues(os.environ.get("SCNET_API_USER", ""))
-            if err:
-                return f"✅ API authentication successful, but failed to list queues: {err}"
-            summary = f"✅ API connection and authentication successful!\n\n"
-            summary += f"HPC URL: {hpc_urls}\n"
-            summary += f"File URL: {efile_urls}\n"
-            summary += f"Cluster ID: {_api_cluster_id}\n"
-            summary += f"Job Manager ID: {_api_job_manager_id}\n\n"
-            summary += f"Available queues ({len(queues)}):\n"
-            for q in queues[:10]:
-                summary += f"  - {q.get('queueName', 'unknown')}: max nodes={q.get('queMaxNodect', '?')}, max cores={q.get('queMaxNcpus', '?')}\n"
-            if len(queues) > 10:
-                summary += f"  ... and {len(queues) - 10} more\n"
-            return summary
-        else:
-            ssh, sftp = _get_ssh()
-            if ssh is None:
-                return "Error: Could not establish SSH connection. Check your environment configuration."
-            try:
-                stdin, stdout, stderr = ssh.exec_command("hostname && whoami && sinfo -s")
-                exit_code = stdout.channel.recv_exit_status()
-                result = stdout.read().decode()
-                if exit_code != 0:
-                    return f"Connected but command failed:\nExit code: {exit_code}\nError: {stderr.read().decode()}"
-                return f"✅ SSH connection successful!\n\nOutput:\n{result}"
-            except Exception as e:
-                return f"Error testing connection: {str(e)}"
+    return test_connection.func()
 
 
 @tool("List Available Partitions")
@@ -743,7 +813,10 @@ def list_available_partitions() -> str:
     Returns:
         Formatted list of available partitions with their specifications
     """
-    mode = _get_api_connection_mode()
+    try:
+        mode = _connection_mode()
+    except VaspPlatformError as exc:
+        return f"Error: {exc}"
 
     if mode == "api":
         username = os.environ.get("SCNET_API_USER", "") or os.environ.get("SUPERCOMPUTING_USERNAME", "")
@@ -766,18 +839,9 @@ def list_available_partitions() -> str:
         return summary
 
     else:  # ssh mode
-        ssh, _ = _get_ssh()
-        if ssh is None:
-            return "Error: SSH connection not available."
-
         try:
-            stdin, stdout, stderr = ssh.exec_command("sinfo -s")
-            exit_code = stdout.channel.recv_exit_status()
-            output = stdout.read().decode()
-            error = stderr.read().decode()
-
-            if exit_code != 0:
-                return f"Error listing partitions: {error}"
+            ssh, _ = _get_ssh()
+            output, _ = _run_remote(ssh, "whichpartition", timeout=30)
 
             return f"Available partitions (queues):\n\n{output}"
         except Exception as e:
@@ -801,7 +865,11 @@ def submit_vasp_job(local_input_dir: str) -> str:
     Returns:
         Job ID if submission successful
     """
-    mode = _get_api_connection_mode()
+    try:
+        mode = _connection_mode()
+        _validate_local_inputs(local_input_dir)
+    except VaspPlatformError as exc:
+        return f"Error: {exc}"
 
     # Extract the job directory name from local_input_dir
     # Supports both flat (job_timestamp/input) and nested (job_timestamp/relax/input) layouts
@@ -887,24 +955,18 @@ def submit_vasp_job(local_input_dir: str) -> str:
         return f"✅ Job submitted successfully via API!\n\nJob ID: {job_id}\nUploaded files: {', '.join(uploaded)}\nRemote directory: {remote_dir}\nPartition: {partition}\nNodes: {nodes}, Tasks per node: {tasks_per_node}"
 
     else:  # ssh mode
-        ssh, sftp = _get_ssh()
-        if ssh is None or sftp is None:
-            return "Error: SSH/SFTP connection not available"
+        try:
+            ssh, sftp = _get_ssh()
+        except VaspPlatformError as exc:
+            return f"Error: {exc}"
 
         try:
-            # Create base directory if it doesn't exist
-            ssh.exec_command(f"mkdir -p {base_remote_dir}")
-            # Create job-specific directory
-            ssh.exec_command(f"mkdir -p {remote_dir}")
-
-            # Get absolute path (expands ~ to full path) using realpath
-            stdin, stdout, stderr = ssh.exec_command(f"realpath {remote_dir}")
-            exit_code = stdout.channel.recv_exit_status()
-            if exit_code != 0:
-                error = stderr.read().decode()
-                return f"Error: Failed to create remote directory {remote_dir}: {error}"
-            # Get absolute path (expands ~ to full path)
-            abs_remote_dir = stdout.read().decode().strip()
+            username = os.environ["SUPERCOMPUTING_USERNAME"]
+            abs_remote_dir = _resolve_remote_path(ssh, remote_dir, username)
+            # Refuse overwrite: a submitted calculation directory is immutable.
+            exists_cmd = f"test ! -e {shlex.quote(abs_remote_dir)}"
+            _run_remote(ssh, exists_cmd)
+            _run_remote(ssh, f"mkdir -p -- {shlex.quote(abs_remote_dir)}")
         except Exception as e:
             return f"Error creating remote directory: {str(e)}"
 
@@ -922,18 +984,12 @@ def submit_vasp_job(local_input_dir: str) -> str:
             return f"Error uploading files: {str(e)}"
 
         # Submit job
-        cmd = f"cd {remote_dir} && sbatch vasp.slurm"
+        cmd = f"cd -- {shlex.quote(remote_dir)} && sbatch vasp.slurm"
         try:
-            stdin, stdout, stderr = ssh.exec_command(cmd)
-            exit_code = stdout.channel.recv_exit_status()
-            output = stdout.read().decode()
-            error = stderr.read().decode()
-
-            if exit_code != 0:
-                return f"Job submission failed with exit code {exit_code}:\n{error}"
+            output, _ = _run_remote(ssh, cmd, timeout=30)
 
             # Parse job ID from output: "Submitted batch job 123456"
-            match = re.search(r'Submitted batch job (\d+)', output)
+            match = re.search(r'(?i)submitted\s+batch\s+job\s+(\d+)', output)
             if not match:
                 return f"Could not parse job ID from output: {output}"
 
@@ -955,7 +1011,10 @@ def check_job_status(job_id: int) -> str:
     Returns:
         Current job status (PENDING, RUNNING, COMPLETED, FAILED)
     """
-    mode = _get_api_connection_mode()
+    try:
+        mode = _connection_mode()
+    except VaspPlatformError as exc:
+        return f"Error: {exc}"
 
     if mode == "api":
         status, job_name, err = _api_get_job_status(str(job_id))
@@ -964,44 +1023,46 @@ def check_job_status(job_id: int) -> str:
         return f"Job {job_id} status: {status}\nName: {job_name if job_name else 'N/A'}"
 
     else:  # ssh mode
-        ssh, _ = _get_ssh()
-        if ssh is None:
-            return "Error: SSH connection not available"
-
         try:
-            stdin, stdout, stderr = ssh.exec_command(f"squeue -j {job_id} -h")
+            if not str(job_id).isdigit():
+                return f"Error: invalid Slurm job ID: {job_id!r}"
+            ssh, _ = _get_ssh()
+            stdin, stdout, stderr = ssh.exec_command(
+                f"squeue -j {int(job_id)} -h -o '%T|%P|%j|%M'", timeout=30
+            )
             exit_code = stdout.channel.recv_exit_status()
             output = stdout.read().decode()
+            queue_error = stderr.read().decode()
 
-            if exit_code != 0 or not output.strip():
+            if exit_code != 0 and output.strip():
+                return f"Error checking squeue: {queue_error.strip()}"
+            if not output.strip():
                 # No output from squeue means job is no longer in queue
                 # Check accounting with sacct for completion status
-                stdin2, stdout2, stderr2 = ssh.exec_command(f"sacct -j {job_id} -o State -n -P")
+                stdin2, stdout2, stderr2 = ssh.exec_command(
+                    f"sacct -j {int(job_id)} -X -n -P -o JobIDRaw,State,Submit,Elapsed", timeout=30
+                )
+                sacct_code = stdout2.channel.recv_exit_status()
                 output2 = stdout2.read().decode()
+                sacct_error = stderr2.read().decode()
+                if sacct_code != 0:
+                    return f"Error checking sacct: {sacct_error.strip()}"
                 if output2.strip():
-                    state = output2.strip().split('\n')[0]
-                    return f"Job {job_id} status: {state}"
+                    fields = output2.strip().splitlines()[0].split("|")
+                    state = fields[1].split("+")[0].strip().upper() if len(fields) > 1 else "UNKNOWN"
+                    submit_time = fields[2].strip() if len(fields) > 2 else ""
+                    elapsed = fields[3].strip() if len(fields) > 3 else ""
+                    success = state == "COMPLETED"
+                    terminal = state in {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "PREEMPTED"}
+                    return (f"Job {job_id} status: {state}\nSubmit time: {submit_time or 'N/A'}\n"
+                            f"Elapsed: {elapsed or 'N/A'}\nTerminal: {terminal}\nSuccess: {success}")
                 else:
                     return f"Job {job_id} not found in queue or accounting"
 
             # Job is still in queue, parse status
-            parts = output.strip().split()
-            if len(parts) >= 5:
-                status_code = parts[4]
-                status_map = {
-                    'PD': 'PENDING (queued)',
-                    'R': 'RUNNING',
-                    'CG': 'COMPLETING (finalizing)',
-                    'CF': 'CONFIGURING',
-                    'NF': 'NODE_FAIL',
-                    'RV': 'REVOKED',
-                    'SE': 'SPECIAL_EXIT',
-                    'ST': 'STOPPED',
-                    'S': 'SUSPENDED'
-                }
-                status = status_map.get(status_code, status_code)
-                partition = parts[1]
-                name = parts[2]
+            parts = output.strip().split("|", 3)
+            if len(parts) >= 3:
+                status, partition, name = parts[:3]
                 return f"Job {job_id} status: {status}\nPartition: {partition}\nName: {name}"
             else:
                 return f"Job {job_id} is in queue:\n{output}"

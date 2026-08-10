@@ -1,0 +1,24 @@
+models:
+  - id: glasscrewagent
+    kind: glasscrew
+    enabled: true
+
+  # General-purpose LLM example. Use the same temperature and max_tokens for fairness.
+  - id: general-llm
+    kind: openai_compatible
+    enabled: false
+    model: gpt-4.1-mini
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    temperature: 0
+    max_tokens: 1024
+
+  # Scientific/materials model served by vLLM, SGLang, Ollama proxy, etc.
+  - id: scientific-llm
+    kind: openai_compatible
+    enabled: false
+    model: your-materials-model
+    base_url: http://localhost:8000/v1
+    api_key_env: LOCAL_LLM_API_KEY
+    temperature: 0
+    max_tokens: 1024

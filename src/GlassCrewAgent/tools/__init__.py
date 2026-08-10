@@ -11,7 +11,9 @@ from src.GlassCrewAgent.tools.MPtools import (
     search_materials_containing_elements
 )
 from src.GlassCrewAgent.tools.VAE_tools import generate_glass_composition
+from src.GlassCrewAgent.tools.photoelectric_vae_tools import generate_photoelectric_detector_candidates
 from src.GlassCrewAgent.tools.qdrant_search_tool import search_papers_in_qdrant
+from src.GlassCrewAgent.tools.photoelectric_process_kb_tool import search_photoelectric_process_knowledge
 from src.GlassCrewAgent.tools.meep_tools import (
     create_simulation_cell,
     add_block_geometry,
@@ -61,7 +63,9 @@ __all__ = [
     "get_density_by_formula",
     "search_materials_containing_elements",
     "generate_glass_composition",
+    "generate_photoelectric_detector_candidates",
     "search_papers_in_qdrant",
+    "search_photoelectric_process_knowledge",
     "create_simulation_cell",
     "add_block_geometry",
     "add_cylinder_geometry",
@@ -86,4 +90,3 @@ __all__ = [
     "parse_vasp_output",
     "plot_vasp_summary_plots",
 ]
-

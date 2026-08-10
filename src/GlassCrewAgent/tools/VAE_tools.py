@@ -1,459 +1,175 @@
-import joblib
-import torch.nn.functional as F
-import torch
-import torch.nn as nn
+"""CrewAI tool for inverse glass design with the deployed hierarchical CVAEs."""
+
 import json
-import pandas as pd
-import os
-from typing import Optional, List, Dict, Any
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, Optional
+
 from crewai.tools import tool
 
 
-class CVAE(nn.Module):
-    """
-    Conditional Variational Autoencoder (CVAE) for glass composition generation.
-    
-    This model generates glass compositions conditioned on optical properties:
-    refractive index, Abbe number, and mean dispersion. The output contains
-    elemental/component ratios plus the glass transition temperature (Tg).
-    """
-    def __init__(self, cond_dim=3, output_dim=77, latent_dim=10):
-        super().__init__()
-        self.encoder = nn.Sequential(
-            nn.Linear(output_dim + cond_dim, 128),
-            nn.LeakyReLU(0.2),
-            nn.Dropout(0.2),
-            nn.Linear(128, 64),
-            nn.LeakyReLU(0.2),
-            nn.Dropout(0.2),
-            nn.Linear(64, 32),
-            nn.LeakyReLU(0.2),
-            nn.Dropout(0.2)
-        )
-        self.fc_mu = nn.Linear(32, latent_dim)
-        self.fc_logvar = nn.Linear(32, latent_dim)
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+GENERATOR_SCRIPT = PROJECT_ROOT / "model" / "generate_hierarchical_recipes.py"
+MODEL_DIR = PROJECT_ROOT / "output" / "hierarchical_compound_cvaes"
+GLASSPY_DATA_HOME = PROJECT_ROOT / "output" / "glasspy_runtime_data"
+GLASSPY_PYTHON = Path("/home/shiqiany/miniconda3/envs/GlassForward/bin/python")
 
-        self.decoder = nn.Sequential(
-            nn.Linear(latent_dim + cond_dim, 64),
-            nn.LeakyReLU(0.2),
-            nn.Dropout(0.2),
-            nn.Linear(64, 128),
-            nn.LeakyReLU(0.2),
-            nn.Dropout(0.2),
-            nn.Linear(128, 64),
-            nn.LeakyReLU(0.2),
-            nn.Dropout(0.2),
-            nn.Linear(64, output_dim),
-            nn.LeakyReLU(0.2)
-        )
-
-    def reparameterize(self, mu, logvar):
-        """
-        Reparameterization trick for VAE training.
-        
-        Args:
-            mu: Mean of the latent distribution
-            logvar: Log variance of the latent distribution
-            
-        Returns:
-            Sampled latent vector
-        """
-        std = torch.exp(0.5 * logvar)
-        eps = torch.randn_like(std)
-        return mu + eps * std
-
-    def forward(self, x, c):
-        """
-        Forward pass through the CVAE.
-        
-        Args:
-            x: Input composition
-            c: Conditioning parameters (optical properties)
-            
-        Returns:
-            Tuple of (reconstructed_x, mu, logvar)
-        """
-        x_cond = torch.cat([x, c], dim=1)
-        h = self.encoder(x_cond)
-        mu = self.fc_mu(h)
-        logvar = self.fc_logvar(h)
-        z = self.reparameterize(mu, logvar)
-        z_cond = torch.cat([z, c], dim=1)
-        return self.decoder(z_cond), mu, logvar
-
-
-# Global variables for lazy loading (defined after CVAE class)
-_device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-_model: Optional[CVAE] = None
-_scaler: Optional[Any] = None
-_element_list: Optional[List[str]] = None
-
-# Dataset statistics for handling missing parameters
-# Mean values calculated from training dataset
-_PARAM_MEAN = {
-    'refractive_index': 1.58,
-    'abbe_number': 46.5,
-    'mean_dispersion': 0.0126
-}
-
-# Parameter constraints for validation
-_PARAM_RANGES = {
-    'refractive_index': (1.45, 1.85),
-    'abbe_number': (20, 80),
-    'mean_dispersion': (0.005, 0.03)
+CHEMISTRY_LABELS = {
+    "oxide": "oxide glass",
+    "halide": "halide glass",
+    "chalcogenide": "chalcogenide glass",
+    "other": "other chemistry",
+    "oxide_halide_mixed": "oxide-halide mixed glass",
+    "oxide_chalcogenide_mixed": "oxide-chalcogenide mixed glass",
+    "halide_chalcogenide_mixed": "halide-chalcogenide mixed glass",
 }
 
 
-def get_model() -> CVAE:
-    """
-    Lazy load the pre-trained CVAE model.
-    
-    Returns:
-        Loaded CVAE model in evaluation mode
-    """
-    global _model
-    if _model is None:
-         model_path = os.path.join('data', 'models', 'cvae_model.pth')
-         # Add CVAE class to main module's globals to handle pickling from __main__
-         import sys
-         if 'CVAE' not in sys.modules['__main__'].__dict__:
-             sys.modules['__main__'].CVAE = CVAE
-         
-         # In PyTorch 2.6+, weights_only defaults to True which doesn't allow unpickling custom classes
-         # Since we trust this local model file, we explicitly set weights_only=False
-         loaded_data = torch.load(model_path, map_location=_device, weights_only=False)
-         
-         if isinstance(loaded_data, CVAE):
-             # File contains the entire model
-             _model = loaded_data.to(_device)
-         else:
-             # File contains just the state dictionary
-             _model = CVAE(cond_dim=3, output_dim=77, latent_dim=10).to(_device)
-             _model.load_state_dict(loaded_data)
-         
-         _model.eval()
-    return _model
+def _strict_float(value: Any, name: str) -> float:
+    if value is None:
+        raise ValueError(f"{name} is required by the deployed three-property CVAE.")
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number, not a Boolean value.")
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a plain number; got {value!r}.") from exc
 
 
-def get_scaler():
-    """
-    Lazy load the output scaler for denormalization.
-    
-    Returns:
-        Fitted scaler for inverse transformation
-    """
-    global _scaler
-    if _scaler is None:
-        scaler_path = os.path.join('data', 'models', 'output_scaler.pkl')
-        _scaler = joblib.load(scaler_path)
-    return _scaler
-
-
-def get_element_list() -> List[str]:
-    """
-    Lazy load the list of elements/components from file.
-    
-    Returns:
-        List of element/component names
-    """
-    global _element_list
-    if _element_list is None:
-        element_path = os.path.join('data','models','element_list.json')
-        with open(element_path, "r") as f:
-            _element_list = json.load(f)
-    return _element_list
-
-
-def inverse_design(
-    cvae_model: CVAE,
-    c_input: torch.Tensor,
-    performance_predictor=None,
-    target_c=None,
-    num_samples: int = 100,
-    top_k: int = 5
-) -> pd.DataFrame:
-    """
-    Generate glass composition candidates using the trained CVAE model.
-    
-    Args:
-        cvae_model: Trained CVAE model
-        c_input: Condition tensor of shape [1, cond_dim]
-        performance_predictor: Optional performance predictor model
-        target_c: Target conditions for evaluation if using performance predictor
-        num_samples: Number of candidate samples to generate
-        top_k: Number of top candidates to return based on score
-        
-    Returns:
-        DataFrame containing top-k candidates with composition, Tg, and score
-    """
-    cvae_model.eval()
-    with torch.no_grad():
-        # Repeat condition for all samples
-        c_repeated = c_input.repeat(num_samples, 1)  # [num_samples, cond_dim]
-        latent_dim = cvae_model.fc_mu.out_features
-
-        # Sample latent vectors from standard normal distribution
-        z = torch.randn(num_samples, latent_dim, device=_device)
-
-        # Decode to get compositions
-        z_cond = torch.cat([z, c_repeated], dim=1)
-        outputs = cvae_model.decoder(z_cond)  # [num_samples, output_dim]
-
-        if performance_predictor is not None and target_c is not None:
-            # Use performance predictor to evaluate candidates against target
-            predicted_c = performance_predictor(outputs)
-            loss = F.mse_loss(predicted_c, target_c.repeat(num_samples, 1), reduction='none')
-            scores = loss.mean(dim=1)  # Average MSE per sample
-        else:
-            # Without predictor, score based on distance from mean
-            scores = torch.norm(outputs - outputs.mean(dim=0), dim=1)
-
-        # Select top-k candidates with lowest scores
-        topk_indices = torch.topk(-scores, top_k).indices
-        top_outputs = outputs[topk_indices]
-        top_scores = scores[topk_indices]
-
-        # Inverse transform to get original scale
-        scaler = get_scaler()
-        top_outputs_np = top_outputs.cpu().numpy()
-        top_outputs_orig = scaler.inverse_transform(top_outputs_np)
-
-        # Extract composition (all except last column which is Tg)
-        composition = top_outputs_orig[:, :-1]
-        composition_sum = composition.sum(axis=1, keepdims=True)
-        composition_normalized = composition / (composition_sum + 1e-8)  # Prevent division by zero
-
-        # Update with normalized compositions
-        top_outputs_orig[:, :-1] = composition_normalized
-
-        # Create result DataFrame
-        element_list = get_element_list()
-        output_names = element_list + ['Tg']
-        result_df = pd.DataFrame(top_outputs_orig, columns=output_names)
-        result_df['score'] = top_scores.cpu().numpy()
-
-        return result_df.sort_values('score')
-
-
-def validate_parameters(
-    refractive_index: Optional[float] = None,
-    abbe_number: Optional[float] = None,
-    mean_dispersion: Optional[float] = None
+def _run_generator(
+    refractive_index: float,
+    abbe_number: float,
+    mean_dispersion: float,
+    chemistry: Optional[str],
+    num_samples: int,
+    top_k: int,
+    seed: int,
 ) -> Dict[str, Any]:
-    """
-    Validate input parameters against known acceptable ranges.
-    
-    Args:
-        refractive_index: Input refractive index
-        abbe_number: Input Abbe number
-        mean_dispersion: Input mean dispersion
-        
-    Returns:
-        Dictionary with validation result and messages
-    """
-    errors = []
-    warnings = []
-    
-    # Check that at least one parameter is provided
-    if all(p is None for p in [refractive_index, abbe_number, mean_dispersion]):
-        errors.append("At least one parameter must be provided.")
-        return {'valid': False, 'errors': errors, 'warnings': warnings}
-    
-    # Validate each provided parameter
-    if refractive_index is not None:
-        min_val, max_val = _PARAM_RANGES['refractive_index']
-        if not (min_val <= refractive_index <= max_val):
-            warnings.append(
-                f"Refractive index {refractive_index} is outside typical range [{min_val}, {max_val}]."
-            )
-    
-    if abbe_number is not None:
-        min_val, max_val = _PARAM_RANGES['abbe_number']
-        if not (min_val <= abbe_number <= max_val):
-            warnings.append(
-                f"Abbe number {abbe_number} is outside typical range [{min_val}, {max_val}]."
-            )
-    
-    if mean_dispersion is not None:
-        min_val, max_val = _PARAM_RANGES['mean_dispersion']
-        if not (min_val <= mean_dispersion <= max_val):
-            warnings.append(
-                f"Mean dispersion {mean_dispersion} is outside typical range [{min_val}, {max_val}]."
-            )
-    
-    return {
-        'valid': True,
-        'errors': errors,
-        'warnings': warnings
-    }
+    if not GENERATOR_SCRIPT.is_file():
+        raise FileNotFoundError(f"Hierarchical generator not found: {GENERATOR_SCRIPT}")
+    if not MODEL_DIR.is_dir():
+        raise FileNotFoundError(f"Trained hierarchical CVAEs not found: {MODEL_DIR}")
 
-
-def prepare_conditions(
-    refractive_index: Optional[float] = None,
-    abbe_number: Optional[float] = None,
-    mean_dispersion: Optional[float] = None
-) -> List[float]:
-    """
-    Prepare conditions list, using mean values for missing parameters.
-    
-    Args:
-        refractive_index: Refractive index (optional)
-        abbe_number: Abbe number (optional)
-        mean_dispersion: Mean dispersion (optional)
-        
-    Returns:
-        List of three conditions with defaults filled in
-    """
-    cond = [
-        refractive_index if refractive_index is not None else _PARAM_MEAN['refractive_index'],
-        abbe_number if abbe_number is not None else _PARAM_MEAN['abbe_number'],
-        mean_dispersion if mean_dispersion is not None else _PARAM_MEAN['mean_dispersion']
+    command = [
+        sys.executable,
+        str(GENERATOR_SCRIPT),
+        "--refractive-index", str(refractive_index),
+        "--abbe-number", str(abbe_number),
+        "--mean-dispersion", str(mean_dispersion),
+        "--model-dir", str(MODEL_DIR),
+        "--draws-per-model", str(num_samples),
+        "--top-k", str(top_k),
+        "--seed", str(seed),
+        "--forward-python", str(GLASSPY_PYTHON),
+        "--glasspy-data-home", str(GLASSPY_DATA_HOME),
     ]
-    return cond
+    if chemistry:
+        command.extend(["--chemistry", chemistry])
+
+    completed = subprocess.run(
+        command,
+        cwd=PROJECT_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).strip()
+        raise RuntimeError(detail or f"generator exited with code {completed.returncode}")
+    try:
+        return json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("The hierarchical generator returned invalid JSON.") from exc
 
 
-@tool("Generate Glass Composition from Optical Properties")
+def _format_result(payload: Dict[str, Any], chemistry: Optional[str]) -> str:
+    target = payload["target"]
+    candidates = payload.get("candidates", [])
+    lines = [
+        "# Generated Glass Compound Recipes",
+        "",
+        "## Design target",
+        f"- Refractive index: **{target['RefractiveIndex']:.6g}**",
+        f"- Abbe number: **{target['AbbeNum']:.6g}**",
+        f"- Mean dispersion: **{target['MeanDispersion']:.6g}**",
+        f"- Chemistry constraint: **{CHEMISTRY_LABELS.get(chemistry, 'unspecified; all available models queried')}**",
+        f"- Candidates retained after deduplication: **{payload['candidates_after_deduplication']}**",
+        f"- Screening backend: **{payload['forward_backend']}**",
+        "",
+        "Candidates are ranked jointly by optical-property agreement, VITRIFY glass-formation probability, composition applicability distance, and recipe complexity. Lower total score is better.",
+        "",
+    ]
+    if payload.get("backend_notice"):
+        lines.extend(["## Backend notice", str(payload["backend_notice"]), ""])
+    for candidate in candidates:
+        prediction = candidate["forward_prediction"]
+        probability = candidate.get("glass_formation_probability")
+        probability_text = "unavailable" if probability is None else f"{probability:.4f}"
+        distance = candidate.get("applicability_distance")
+        distance_text = "unavailable" if distance is None else f"{distance:.4f}"
+        lines.extend([
+            f"## Candidate {candidate['rank']}: {candidate['formula']}",
+            f"- Source model: {candidate['source_model']}",
+            f"- GlassNet refractive index: {prediction['RefractiveIndex']:.6f}",
+            f"- GlassNet Abbe number: {prediction['AbbeNum']:.6f}",
+            f"- GlassNet mean dispersion: {prediction['MeanDispersion']:.8f}",
+            f"- VITRIFY glass-formation probability: {probability_text}",
+            f"- Applicability distance: {distance_text}",
+            f"- Standardized property error: {candidate['property_error_standardized']:.6f}",
+            f"- Total ranking score: {candidate['total_ranking_score']:.6f}",
+            "- Composition (mol%):",
+        ])
+        for compound, value in candidate["recipe_mol_percent"].items():
+            lines.append(f"  - {compound}: {value:.4f}%")
+        lines.extend([f"  - Total: {sum(candidate['recipe_mol_percent'].values()):.4f}%", ""])
+    lines.extend([
+        "## Scientific scope",
+        "These are computational screening candidates. GlassNet and VITRIFY are pretrained screening models based on SciGlass-related data; their predictions are not independent experimental validation. Applicability distance should be considered together with the probability and property error.",
+    ])
+    return "\n".join(lines)
+
+
+@tool("Generate Glass Compound Recipes from Optical Properties")
 def generate_glass_composition(
-    refractive_index: Optional[float] = None,
-    abbe_number: Optional[float] = None,
-    mean_dispersion: Optional[float] = None,
+    refractive_index: float,
+    abbe_number: float,
+    mean_dispersion: float,
+    chemistry: Optional[str] = None,
     num_samples: int = 200,
-    top_k: int = 5
+    top_k: int = 5,
+    seed: int = 2026,
 ) -> str:
-    """
-    Generate glass composition candidates using a trained Conditional Variational Autoencoder (CVAE) model.
-    
-    This tool generates glass compositions (element/component percentages) and predicts the glass transition temperature (Tg)
-    based on the given optical properties. You can provide any combination of the three optical parameters:
-    - Refractive index (nd)
-    - Abbe number (νd)
-    - Mean dispersion (ΔP)
-    
-    At least one parameter must be provided. Missing parameters will be filled with dataset average values automatically.
+    """Generate and rank compound-level glass recipes for three optical targets.
 
-    You are about to call the tool `generate_glass_composition_from_optical_properties`. To prevent API errors, you MUST follow these rules when generating the arguments JSON:
-
-    1.  **Skip Empty/Null Fields:** If a parameter value is empty, unknown, or not provided by the user, **DO NOT include that field** in the JSON arguments. Never pass an empty string `""` for a numeric field.
-    2.  **Numeric Validation:** The backend strictly validates data types. The field `mean_dispersion` must be a valid number (float). If you do not have a specific value for `mean_dispersion`, **omit the field entirely** from the arguments object.
-    3.  **Correct Example:**
-        *   If you only have `refractive_index` and `abbe_number`, send:
-            ```json
-            {
-            "refractive_index": 2.5,
-            "abbe_number": 20.0,
-            "num_samples": 200,
-            "top_k": 5
-            }
-            ```
-    4.  **Forbidden Example:**
-        *   Never send:
-            ```json
-            {
-            "refractive_index": 2.5,
-            "abbe_number": 20.0,
-            "mean_dispersion": "" // This will crash the API
-            }
-            ```
-    
-    Args:
-        refractive_index: Target refractive index of the glass (typical range: 1.45 to 1.85)
-        abbe_number: Target Abbe number of the glass (typical range: 20 to 80)
-        mean_dispersion: Target mean dispersion of the glass (typical range: 0.005 to 0.03)
-        num_samples: Number of candidate samples to generate (default: 200)
-        top_k: Number of top candidates to return (default: 5)
-        
-    Returns:
-        A formatted string containing the top generated glass compositions with their properties.
+    Provide refractive index, Abbe number, and mean dispersion as plain numbers.
+    If chemistry is omitted, the unified model and every available chemistry expert
+    are queried. Otherwise chemistry may be oxide, halide, chalcogenide, other, or
+    one of the supported mixed labels. Results are screened by GlassNet, VITRIFY,
+    and a training-domain distance metric.
     """
-    # Strict type checking and conversion
-    def to_float_strict(val, param_name):
-        if val is None:
-            return None
-        if isinstance(val, (int, float)):
-            return float(val)
-        if isinstance(val, str):
-            try:
-                return float(val.strip())
-            except ValueError:
-                raise ValueError(f"{param_name} must be a valid floating-point number. Got: '{val}'")
-        raise ValueError(f"{param_name} has invalid type {type(val)}. Must be a number.")
-    
     try:
-        refractive_index = to_float_strict(refractive_index, "refractive_index")
-        abbe_number = to_float_strict(abbe_number, "abbe_number")
-        mean_dispersion = to_float_strict(mean_dispersion, "mean_dispersion")
-        if isinstance(num_samples, str):
-            num_samples = int(num_samples.strip())
-        if isinstance(top_k, str):
-            top_k = int(top_k.strip())
-    except ValueError as e:
-        return f"Input type error: {str(e)}\n" \
-               f"All optical parameters must be numerical floating-point values.\n" \
-               f"refractive_index: target refractive index (float)\n" \
-               f"abbe_number: target Abbe number (float)\n" \
-               f"mean_dispersion: target mean dispersion (float)"
-    
-    # Validate input parameters
-    validation = validate_parameters(refractive_index, abbe_number, mean_dispersion)
-    if not validation['valid']:
-        error_msg = "Errors in input parameters:\n"
-        for error in validation['errors']:
-            error_msg += f"- {error}\n"
-        return error_msg
-    
-    # Prepare conditions with defaults for missing parameters
-    conditions = prepare_conditions(refractive_index, abbe_number, mean_dispersion)
-    
-    try:
-        # Load model and generate candidates
-        model = get_model()
-        cond_tensor = torch.tensor(conditions, dtype=torch.float32).unsqueeze(0).to(_device)
-        result_df = inverse_design(model, cond_tensor, num_samples=num_samples, top_k=top_k)
-        
-        # Convert to formatted output string
-        output = "# Generated Glass Compositions\n\n"
-        output += f"Input conditions:\n"
-        if refractive_index is not None:
-            output += f"- Refractive Index: **{refractive_index}**\n"
-        else:
-            output += f"- Refractive Index: *not provided (using dataset mean {_PARAM_MEAN['refractive_index']})*\n"
-            
-        if abbe_number is not None:
-            output += f"- Abbe Number: **{abbe_number}**\n"
-        else:
-            output += f"- Abbe Number: *not provided (using dataset mean {_PARAM_MEAN['abbe_number']})*\n"
-            
-        if mean_dispersion is not None:
-            output += f"- Mean Dispersion: **{mean_dispersion}**\n"
-        else:
-            output += f"- Mean Dispersion: *not provided (using dataset mean {_PARAM_MEAN['mean_dispersion']})*\n"
-        
-        # Add any validation warnings
-        if validation['warnings']:
-            output += "\n### Warnings:\n"
-            for warning in validation['warnings']:
-                output += f"- {warning}\n"
-        
-        # Format each candidate
-        output += f"\n## Top {len(result_df)} Candidates:\n\n"
-        
-        for i, (_, row) in enumerate(result_df.iterrows(), 1):
-            output += f"### Candidate {i}\n"
-            output += f"- **Predicted Tg**: {row['Tg']:.1f} °C\n"
-            output += f"- **Score**: {row['score']:.4f} (lower is better)\n"
-            output += "\n**Composition (molar percentage):**\n"
-            
-             # List ALL components (even with low concentration) as requested
-            element_list = get_element_list()
-            all_comps = []
-            for elem in element_list:
-                val = row[elem]
-                all_comps.append(f"  - {elem}: {val:.2f}%")
-             
-            output += "\n".join(all_comps)
-            output += "\n\n"
-        
-        return output
-        
-    except Exception as e:
-        return f"Error during glass composition generation: {str(e)}"
+        refractive_index = _strict_float(refractive_index, "refractive_index")
+        abbe_number = _strict_float(abbe_number, "abbe_number")
+        mean_dispersion = _strict_float(mean_dispersion, "mean_dispersion")
+        num_samples, top_k, seed = int(num_samples), int(top_k), int(seed)
+        if num_samples < 1 or top_k < 1:
+            raise ValueError("num_samples and top_k must be positive integers.")
+        if top_k > num_samples * 8:
+            raise ValueError("top_k is too large for the requested sampling budget.")
+        if chemistry is not None:
+            chemistry = chemistry.strip().lower()
+            if chemistry not in CHEMISTRY_LABELS:
+                raise ValueError(
+                    "chemistry must be one of: " + ", ".join(CHEMISTRY_LABELS)
+                )
+        payload = _run_generator(
+            refractive_index, abbe_number, mean_dispersion,
+            chemistry, num_samples, top_k, seed,
+        )
+        return _format_result(payload, chemistry)
+    except (TypeError, ValueError) as exc:
+        return f"Input error: {exc}"
+    except (FileNotFoundError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        return f"Glass composition generation failed: {exc}"

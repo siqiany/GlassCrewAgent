@@ -1,0 +1,187 @@
+{
+  "source_rows_with_complete_optical_properties": 29911,
+  "clean_rows": 29805,
+  "rejected": {
+    "composition_sum": 104,
+    "property_range": 2
+  },
+  "split_seed": 2026,
+  "split_counts_before_coverage_filter": {
+    "train": 20864,
+    "validation": 4425,
+    "test": 4516
+  },
+  "overlap_threshold": 0.15,
+  "max_other_fraction": 0.2,
+  "vocabulary_size": 112,
+  "training_only_vocabulary": true,
+  "most_common_training_compounds": [
+    [
+      "B2O3",
+      13979
+    ],
+    [
+      "SiO2",
+      12482
+    ],
+    [
+      "La2O3",
+      8704
+    ],
+    [
+      "ZnO",
+      7373
+    ],
+    [
+      "ZrO2",
+      6919
+    ],
+    [
+      "BaO",
+      6742
+    ],
+    [
+      "Li2O",
+      6351
+    ],
+    [
+      "Nb2O5",
+      6304
+    ],
+    [
+      "Na2O",
+      6187
+    ],
+    [
+      "TiO2",
+      6102
+    ],
+    [
+      "Al2O3",
+      6074
+    ],
+    [
+      "P2O5",
+      5014
+    ],
+    [
+      "K2O",
+      4860
+    ],
+    [
+      "CaO",
+      4172
+    ],
+    [
+      "Sb2O3",
+      3957
+    ],
+    [
+      "Ta2O5",
+      3724
+    ],
+    [
+      "WO3",
+      3669
+    ],
+    [
+      "Gd2O3",
+      3579
+    ],
+    [
+      "PbO",
+      2364
+    ],
+    [
+      "Y2O3",
+      2350
+    ],
+    [
+      "As2O3",
+      2072
+    ],
+    [
+      "SrO",
+      1975
+    ],
+    [
+      "MgO",
+      1697
+    ],
+    [
+      "Bi2O3",
+      1336
+    ],
+    [
+      "AlF3",
+      1149
+    ],
+    [
+      "GeO2",
+      1082
+    ],
+    [
+      "BaF2",
+      1029
+    ],
+    [
+      "TeO2",
+      884
+    ],
+    [
+      "F",
+      839
+    ],
+    [
+      "CaF2",
+      775
+    ]
+  ],
+  "mean_chemistry_weights": {
+    "oxide": 0.9167926907539368,
+    "halide": 0.07483946532011032,
+    "chalcogenide": 0.00026371414423920214,
+    "other": 0.008103834465146065
+  },
+  "expert_caches": [
+    {
+      "model": "oxide",
+      "samples_before_coverage_filter": 28952,
+      "samples": 28892,
+      "train": 20218,
+      "validation": 4305,
+      "test": 4369
+    },
+    {
+      "model": "halide",
+      "samples_before_coverage_filter": 3719,
+      "samples": 3626,
+      "train": 2539,
+      "validation": 509,
+      "test": 578
+    },
+    {
+      "model": "other",
+      "samples_before_coverage_filter": 617,
+      "samples": 609,
+      "train": 444,
+      "validation": 72,
+      "test": 93
+    },
+    {
+      "model": "oxide_halide_mixed",
+      "samples_before_coverage_filter": 2876,
+      "samples": 2834,
+      "train": 1980,
+      "validation": 408,
+      "test": 446
+    }
+  ],
+  "eligible_models": [
+    "unified",
+    "oxide",
+    "halide",
+    "other",
+    "oxide_halide_mixed"
+  ]
+}

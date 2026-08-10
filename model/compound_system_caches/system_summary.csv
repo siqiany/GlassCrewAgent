@@ -1,0 +1,10 @@
+system,samples_before_deduplication,samples_dropped_low_vocabulary_coverage,samples,output_compounds,effective_min_compound_count,other_mean_fraction,other_max_fraction,cache
+borate,10949,23,10142,55,20,0.0007284461171366274,0.19869999587535858,/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/borate.npz
+silicate,9457,4,8989,56,20,0.000620808859821409,0.16920000314712524,/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/silicate.npz
+phosphate,6163,12,5789,71,20,0.0015759249217808247,0.19500000774860382,/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/phosphate.npz
+halide,1039,18,889,74,6,0.003473930759355426,0.18000000715255737,/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/halide.npz
+tellurite,740,26,680,44,5,0.007551172748208046,0.20000000298023224,/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/tellurite.npz
+germanate,551,3,503,40,5,0.001399637432768941,0.13121312856674194,/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/germanate.npz
+other_oxide,424,13,395,43,5,0.0015272004529833794,0.20000000298023224,/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/other_oxide.npz
+bismuthate,347,4,335,29,5,0.0016426751390099525,0.17389999330043793,/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/bismuthate.npz
+aluminate,125,7,113,22,5,0.005875642877072096,0.20000000298023224,/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/aluminate.npz

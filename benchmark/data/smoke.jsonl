@@ -1,0 +1,2 @@
+{"id":"smoke-mcq-1","benchmark":"smoke","question":"Which glass former is most commonly used in silicate optical glass?","answer":"A","choices":["SiO2","Na2O","CaO","K2O"],"category":"glass","task_type":"multiple_choice","metadata":{"purpose":"test harness only"}}
+{"id":"smoke-num-1","benchmark":"smoke","question":"Using f = 1/lambda with lambda in micrometres, what is the Meep frequency for 0.5 micrometres?","answer":"2.0","choices":[],"category":"fdtd","task_type":"numeric","metadata":{"purpose":"test harness only"}}

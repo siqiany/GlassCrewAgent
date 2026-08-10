@@ -1,11 +1,10 @@
-[README.md](https://github.com/user-attachments/files/28922739/README.md)
 # GlassCrewAgent
 
 > 基于 CrewAI 的多智能体协作系统，用于自动化玻璃材料研究与逆向设计。
 
 ## 概述
 
-GlassCrewAgent 利用 7 个专业 AI 智能体协同工作，覆盖从文献检索、材料属性查询、玻璃组分生成、FDTD 电磁仿真到 VASP 第一性原理计算的完整研究流程。系统提供 **Web 界面**（Flask + SSE 实时流式推送）和 **命令行**两种交互方式。
+GlassCrewAgent 利用 8 个专业 AI 智能体协同工作，覆盖从文献检索、材料属性查询、玻璃组分生成、光电探测晶体逆向设计、FDTD 电磁仿真到 VASP 第一性原理计算的完整研究流程。系统提供 **Web 界面**（Flask + SSE 实时流式推送）和 **命令行**两种交互方式。
 
 ### 工作流
 
@@ -101,8 +100,12 @@ PMG_VASP_PSP_DIR=/path/to/potcar
 
 ### 启动
 
+```bash
+# Web 界面（浏览器访问 http://localhost:5000）
+python app.py
+
 # 命令行
-使用 python -m src.GlassCrewAgent.main以模块化形式启动
+python src/GlassCrewAgent/main.py
 ```
 
 Web 界面提供两个标签页：
@@ -116,6 +119,7 @@ Web 界面提供两个标签页：
 | **searcher** | 文献检索 | arXiv 搜索、Qdrant 语义搜索、PDF 阅读 |
 | **mp_agent** | 材料属性查询 | Materials Project API（结构、带隙、介电常数等） |
 | **composition_generator** | 玻璃组分生成 | CVAE 模型（折射率、阿贝数 → 组分） |
+| **photoelectric_inverse_designer** | 光电探测晶体逆向设计 | CVAE（波长/带隙 → 新化学式）+ MatterGen GPU 晶体 |
 | **fdtd_simulation_agent** | FDTD 电磁仿真 | Meep（透射率/反射率、场分布、谐振频率） |
 | **vasp_calculation_expert** | DFT 第一性原理计算 | VASP（结构优化、能带、态密度） |
 | **reviewer** | 结果验证 | 组分合理性、仿真结果交叉验证 |
@@ -137,6 +141,14 @@ Web 界面提供两个标签页：
 ### 玻璃组分生成（CVAE）
 - 输入：目标折射率、阿贝数、平均色散
 - 输出：77 种组分比例 + 玻璃化转变温度 Tg
+
+### 光电探测晶体逆向设计（新增 CVAE）
+- 输入：目标波长（可选显式带隙）和禁用元素
+- 输出：新的电中性半导体化学式；不将带隙代理表述为探测率、响应率等器件指标
+- 默认第二阶段：MatterGen 按元素体系为每个候选化学式生成一个晶体结构（CUDA
+  必须可用）。项目会自动发现已安装的 MatterGen；如安装位置不同，配置
+  `PHOTOELECTRIC_MATTERGEN_EXECUTABLE`；如模型缓存不在默认位置，再配置
+  `PHOTOELECTRIC_MATTERGEN_HF_HOME`。设置 `generate_crystal=False` 可只输出化学式。
 
 ### FDTD 电磁仿真（Meep）
 - 1D/2D/3D 仿真单元

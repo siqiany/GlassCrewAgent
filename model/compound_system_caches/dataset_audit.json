@@ -1,0 +1,140 @@
+{
+  "source_rows_with_complete_optical_properties": 29911,
+  "clean_rows": 29805,
+  "rejected": {
+    "composition_sum": 104,
+    "property_range": 2
+  },
+  "system_counts": {
+    "aluminate": 125,
+    "bismuthate": 347,
+    "borate": 10949,
+    "chalcogenide": 10,
+    "germanate": 551,
+    "halide": 1039,
+    "other_oxide": 424,
+    "phosphate": 6163,
+    "silicate": 9457,
+    "tellurite": 740
+  },
+  "min_system_samples": 100,
+  "min_compound_count": 20,
+  "trained_system_candidates": [
+    "borate",
+    "silicate",
+    "phosphate",
+    "halide",
+    "tellurite",
+    "germanate",
+    "other_oxide",
+    "bismuthate",
+    "aluminate"
+  ],
+  "system_caches": [
+    {
+      "system": "borate",
+      "samples_before_deduplication": 10949,
+      "samples_dropped_low_vocabulary_coverage": 23,
+      "samples": 10142,
+      "output_compounds": 55,
+      "effective_min_compound_count": 20,
+      "other_mean_fraction": 0.0007284461171366274,
+      "other_max_fraction": 0.19869999587535858,
+      "cache": "/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/borate.npz"
+    },
+    {
+      "system": "silicate",
+      "samples_before_deduplication": 9457,
+      "samples_dropped_low_vocabulary_coverage": 4,
+      "samples": 8989,
+      "output_compounds": 56,
+      "effective_min_compound_count": 20,
+      "other_mean_fraction": 0.000620808859821409,
+      "other_max_fraction": 0.16920000314712524,
+      "cache": "/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/silicate.npz"
+    },
+    {
+      "system": "phosphate",
+      "samples_before_deduplication": 6163,
+      "samples_dropped_low_vocabulary_coverage": 12,
+      "samples": 5789,
+      "output_compounds": 71,
+      "effective_min_compound_count": 20,
+      "other_mean_fraction": 0.0015759249217808247,
+      "other_max_fraction": 0.19500000774860382,
+      "cache": "/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/phosphate.npz"
+    },
+    {
+      "system": "halide",
+      "samples_before_deduplication": 1039,
+      "samples_dropped_low_vocabulary_coverage": 18,
+      "samples": 889,
+      "output_compounds": 74,
+      "effective_min_compound_count": 6,
+      "other_mean_fraction": 0.003473930759355426,
+      "other_max_fraction": 0.18000000715255737,
+      "cache": "/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/halide.npz"
+    },
+    {
+      "system": "tellurite",
+      "samples_before_deduplication": 740,
+      "samples_dropped_low_vocabulary_coverage": 26,
+      "samples": 680,
+      "output_compounds": 44,
+      "effective_min_compound_count": 5,
+      "other_mean_fraction": 0.007551172748208046,
+      "other_max_fraction": 0.20000000298023224,
+      "cache": "/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/tellurite.npz"
+    },
+    {
+      "system": "germanate",
+      "samples_before_deduplication": 551,
+      "samples_dropped_low_vocabulary_coverage": 3,
+      "samples": 503,
+      "output_compounds": 40,
+      "effective_min_compound_count": 5,
+      "other_mean_fraction": 0.001399637432768941,
+      "other_max_fraction": 0.13121312856674194,
+      "cache": "/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/germanate.npz"
+    },
+    {
+      "system": "other_oxide",
+      "samples_before_deduplication": 424,
+      "samples_dropped_low_vocabulary_coverage": 13,
+      "samples": 395,
+      "output_compounds": 43,
+      "effective_min_compound_count": 5,
+      "other_mean_fraction": 0.0015272004529833794,
+      "other_max_fraction": 0.20000000298023224,
+      "cache": "/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/other_oxide.npz"
+    },
+    {
+      "system": "bismuthate",
+      "samples_before_deduplication": 347,
+      "samples_dropped_low_vocabulary_coverage": 4,
+      "samples": 335,
+      "output_compounds": 29,
+      "effective_min_compound_count": 5,
+      "other_mean_fraction": 0.0016426751390099525,
+      "other_max_fraction": 0.17389999330043793,
+      "cache": "/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/bismuthate.npz"
+    },
+    {
+      "system": "aluminate",
+      "samples_before_deduplication": 125,
+      "samples_dropped_low_vocabulary_coverage": 7,
+      "samples": 113,
+      "output_compounds": 22,
+      "effective_min_compound_count": 5,
+      "other_mean_fraction": 0.005875642877072096,
+      "other_max_fraction": 0.20000000298023224,
+      "cache": "/home/shiqiany/AIagent/GlassCrewAgent/model/compound_system_caches/aluminate.npz"
+    }
+  ],
+  "condition_units": {
+    "RefractiveIndex": "dimensionless",
+    "AbbeNum": "dimensionless",
+    "MeanDispersion": "absolute nF-nC",
+    "composition": "molar fraction"
+  }
+}

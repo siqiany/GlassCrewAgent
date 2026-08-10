@@ -32,19 +32,22 @@ _sim_context: Dict[str, Any] = {
     "dimensions": None,
     "cell_size": None,
     "current_filename": None,
-    "output_dir": "output/meep_simulations"
+    "output_dir": "output/meep_simulations",
+    "flux_monitors": {},
+    "next_flux_monitor_id": 1,
+    "current_dispersive_material": None,
+    "has_run": False,
 }
 
 
 def _reset_sim_context() -> None:
     """Reset the simulation context for a new simulation."""
-    global _sim_context
     # Get project root directory (parent of tools directory)
     current_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.dirname(os.path.dirname(os.path.dirname(current_dir)))
     output_dir = os.path.join(project_root, "output", "meep_simulations")
 
-    _sim_context = {
+    new_context = {
         "sim": None,
         "geometry": [],
         "sources": [],
@@ -52,8 +55,16 @@ def _reset_sim_context() -> None:
         "dimensions": None,
         "cell_size": None,
         "current_filename": None,
-        "output_dir": output_dir
+        "output_dir": output_dir,
+        "flux_monitors": {},
+        "next_flux_monitor_id": 1,
+        "current_dispersive_material": None,
+        "has_run": False,
     }
+    # Keep the dictionary identity stable for any imported references while
+    # atomically replacing all state belonging to the previous simulation.
+    _sim_context.clear()
+    _sim_context.update(new_context)
     # Create output directory if it doesn't exist
     os.makedirs(output_dir, exist_ok=True)
 
@@ -219,7 +230,8 @@ def add_block_geometry(
     center_z: float = 0.0,
     size_x: Optional[float] = None,
     size_y: Optional[float] = None,
-    size_z: Optional[float] = None
+    size_z: Optional[float] = None,
+    use_current_dispersive_material: bool = False
 ) -> str:
     """
     Add a block (rectangular parallelepiped) geometric object with specified dielectric constant.
@@ -233,6 +245,8 @@ def add_block_geometry(
         size_x: Block size in x direction (microns), default: infinite
         size_y: Block size in y direction (microns), default: infinite
         size_z: Block size in z direction (microns), default: infinite
+        use_current_dispersive_material: If true, use the material most recently
+            created by a dispersive-material tool instead of ``epsilon``
     
     Returns:
         Confirmation of added block
@@ -304,13 +318,23 @@ def add_block_geometry(
     size = mp.Vector3(size_x, size_y, size_z)
 
     material = mp.Medium(epsilon=epsilon)
+    material_description = f"Permittivity (epsilon): {epsilon} (refractive index n ~ {np.sqrt(epsilon):.3f})"
+    if use_current_dispersive_material:
+        material = _sim_context.get("current_dispersive_material")
+        if material is None:
+            return (
+                "Error: No current dispersive material. Call "
+                "set_dispersive_material_from_n or "
+                "set_dispersive_material_lorentzian first."
+            )
+        material_description = "Material: current dispersive material"
     block = mp.Block(size, center=center, material=material)
     _sim_context["geometry"].append(block)
 
     response = f"""Added block geometry:
 - Position: center = ({center_x}, {center_y}, {center_z}) μm
 - Size: ({size_x}, {size_y}, {size_z}) μm
-- Permittivity (ε): {epsilon} (refractive index n ≈ {np.sqrt(epsilon):.3f})
+- {material_description}
 - Total geometry objects: {len(_sim_context["geometry"])}
 """
     return response
@@ -324,7 +348,8 @@ def add_cylinder_geometry(
     center_x: float,
     center_y: float,
     center_z: float = 0.0,
-    axis: str = "z"
+    axis: str = "z",
+    use_current_dispersive_material: bool = False
 ) -> str:
     """
     Add a cylinder geometric object with specified dielectric constant.
@@ -338,6 +363,8 @@ def add_cylinder_geometry(
         center_y: Center y coordinate (microns)
         center_z: Center z coordinate (microns), required for 3d
         axis: Axis along which cylinder extends ("x", "y", or "z")
+        use_current_dispersive_material: If true, use the material most recently
+            created by a dispersive-material tool instead of ``epsilon``
     
     Returns:
         Confirmation of added cylinder
@@ -417,6 +444,16 @@ def add_cylinder_geometry(
     mp_axis = axis_map.get(axis.lower(), mp.Z)
 
     material = mp.Medium(epsilon=epsilon)
+    material_description = f"Permittivity (epsilon): {epsilon} (refractive index n ~ {np.sqrt(epsilon):.3f})"
+    if use_current_dispersive_material:
+        material = _sim_context.get("current_dispersive_material")
+        if material is None:
+            return (
+                "Error: No current dispersive material. Call "
+                "set_dispersive_material_from_n or "
+                "set_dispersive_material_lorentzian first."
+            )
+        material_description = "Material: current dispersive material"
     cylinder = mp.Cylinder(radius, height=height, center=center, axis=mp_axis, material=material)
     _sim_context["geometry"].append(cylinder)
 
@@ -425,7 +462,7 @@ def add_cylinder_geometry(
 - Radius: {radius} μm
 - Height: {height} μm
 - Axis: {axis}
-- Permittivity (ε): {epsilon} (refractive index n ≈ {np.sqrt(epsilon):.3f})
+- {material_description}
 - Total geometry objects: {len(_sim_context["geometry"])}
 """
     return response
@@ -437,7 +474,8 @@ def add_sphere_geometry(
     epsilon: float,
     center_x: float,
     center_y: float,
-    center_z: float = 0.0
+    center_z: float = 0.0,
+    use_current_dispersive_material: bool = False
 ) -> str:
     """
     Add a sphere geometric object with specified dielectric constant.
@@ -449,6 +487,8 @@ def add_sphere_geometry(
         center_x: Center x coordinate (microns)
         center_y: Center y coordinate (microns)
         center_z: Center z coordinate (microns)
+        use_current_dispersive_material: If true, use the material most recently
+            created by a dispersive-material tool instead of ``epsilon``
     
     Returns:
         Confirmation of added sphere
@@ -500,13 +540,23 @@ def add_sphere_geometry(
 
     center = mp.Vector3(center_x, center_y, center_z)
     material = mp.Medium(epsilon=epsilon)
+    material_description = f"Permittivity (epsilon): {epsilon} (refractive index n ~ {np.sqrt(epsilon):.3f})"
+    if use_current_dispersive_material:
+        material = _sim_context.get("current_dispersive_material")
+        if material is None:
+            return (
+                "Error: No current dispersive material. Call "
+                "set_dispersive_material_from_n or "
+                "set_dispersive_material_lorentzian first."
+            )
+        material_description = "Material: current dispersive material"
     sphere = mp.Sphere(radius, center=center, material=material)
     _sim_context["geometry"].append(sphere)
 
     response = f"""Added sphere geometry:
 - Position: center = ({center_x}, {center_y}, {center_z}) μm
 - Radius: {radius} μm
-- Permittivity (ε): {epsilon} (refractive index n ≈ {np.sqrt(epsilon):.3f})
+- {material_description}
 - Total geometry objects: {len(_sim_context["geometry"])}
 """
     return response
@@ -560,7 +610,15 @@ def set_dispersive_material_lorentzian(
     
     susceptibility = []
     for f0, gamma, sigma in zip(lorentzian_frequencies, lorentzian_gammas, lorentzient_sigmas):
-        susceptibility.append(mp.LorentzianSusceptibility(f0, gamma, sigma))
+        if f0 < 0 or gamma < 0:
+            return "Error: Lorentzian frequencies and damping coefficients must be non-negative"
+        susceptibility.append(
+            mp.LorentzianSusceptibility(
+                frequency=f0,
+                gamma=gamma,
+                sigma=sigma,
+            )
+        )
     
     material = mp.Medium(epsilon=epsilon_inf, E_susceptibilities=susceptibility)
     # Store material in context for use in next geometry addition
@@ -583,17 +641,21 @@ def set_dispersive_material_from_n(
     n: float,
     frequency: float,
     f0: float = 0.0,
-    gamma: float = 0.0
+    gamma: float = 0.0,
+    k: float = 0.0
 ) -> str:
     """
     Create a simple dispersive material from a single refractive index at given frequency.
     Convenience wrapper for common optical glass with known n.
     
     Args:
-        n: Refractive index at the specified frequency
+        n: Real part of the refractive index at the specified frequency
         frequency: Operating frequency (in Meep units, 1/λ where λ is vacuum wavelength)
-        f0: Resonant frequency (default: 0 for Drude model)
-        gamma: Damping coefficient (default: 0 for no loss)
+        f0: Deprecated compatibility parameter; use the Lorentzian material tool
+            when a fitted resonant model is available
+        gamma: Deprecated compatibility parameter; use ``k`` for loss at one
+            operating frequency or the Lorentzian material tool for broadband loss
+        k: Non-negative extinction coefficient in the convention n + i*k
     
     Returns:
         Summary of the created dispersive material
@@ -611,24 +673,55 @@ def set_dispersive_material_from_n(
     frequency = to_float(frequency)
     f0 = to_float(f0)
     gamma = to_float(gamma)
+    k = to_float(k)
     
     mp = _get_meep()
     
-    epsilon_inf = n**2
-    sigma = (n**2 - 1) * f0**2 / (frequency**2 - f0**2 + 1j*gamma*frequency) if f0 != 0 else 0
-    
-    material = mp.Medium(epsilon_diagonal=[epsilon_inf])
-    
-    if f0 > 0:
-        susceptibility = [mp.LorentzianSusceptibility(f0, gamma, sigma)]
-        material = mp.Medium(epsilon=epsilon_inf, E_susceptibilities=susceptibility)
+    if n <= 0:
+        return "Error: Refractive index n must be positive"
+    if frequency <= 0:
+        return "Error: frequency must be positive"
+    if k < 0:
+        return "Error: Extinction coefficient k must be non-negative"
+
+    # Meep's time-domain material parameters are real.  At a single target
+    # frequency, a measured complex index n+i*k can be represented by a real
+    # permittivity plus electric conductivity.  Meep uses
+    # epsilon(f) = epsilon_real * (1 + i*sigma_D/(2*pi*f)).
+    epsilon_real = n**2 - k**2
+    epsilon_imag = 2.0 * n * k
+    if epsilon_real <= 0:
+        return (
+            "Error: n^2 - k^2 must be positive for the single-frequency "
+            "conductivity model. Use set_dispersive_material_lorentzian for "
+            "metallic or strongly absorbing materials."
+        )
+    d_conductivity = (
+        2.0 * np.pi * frequency * epsilon_imag / epsilon_real
+        if epsilon_imag > 0
+        else 0.0
+    )
+    material = mp.Medium(
+        epsilon=epsilon_real,
+        D_conductivity=d_conductivity,
+    )
     
     _sim_context["current_dispersive_material"] = material
     
-    response = f"""Created dispersive material from refractive index:
-- Refractive index n = {n} at frequency f = {frequency}
-- ε∞ = {epsilon_inf}
-- f0 = {f0}, gamma = {gamma}
+    compatibility_warning = ""
+    if f0 != 0 or gamma != 0:
+        compatibility_warning = (
+            "\n- Warning: f0 and gamma are deprecated here and were not used; "
+            "use set_dispersive_material_lorentzian for a fitted broadband model"
+        )
+
+    response = f"""Created lossy material from complex refractive index:
+- Target refractive index: {n} + {k}i at frequency f = {frequency}
+- Complex permittivity at target: {epsilon_real} + {epsilon_imag}i
+- Meep D_conductivity: {d_conductivity}
+- Model scope: matches n and k at the target frequency; use a fitted Lorentzian model for broadband accuracy{compatibility_warning}
+
+Pass use_current_dispersive_material=true when adding the target geometry.
 """
     return response
 
@@ -845,6 +938,10 @@ def initialize_simulation(
     )
     
     _sim_context["sim"] = sim
+    # A rebuilt Simulation cannot reuse monitor objects from the previous one.
+    _sim_context["flux_monitors"] = {}
+    _sim_context["next_flux_monitor_id"] = 1
+    _sim_context["has_run"] = False
     
     response = f"""Simulation initialized:
 - Dimensions: {dimensions}D
@@ -887,11 +984,21 @@ def run_simulation_until_time(
     if sim is None:
         return "Error: Call initialize_simulation first"
     
-    sim.run(until=run_until)
+    if run_until <= 0:
+        return "Error: run_until must be positive"
+
+    try:
+        sim.run(until=run_until)
+    except Exception as exc:
+        _sim_context["has_run"] = False
+        return f"Error: Meep simulation failed: {exc}"
+
+    _sim_context["has_run"] = True
     
+    final_time = sim.round_time() if callable(sim.round_time) else sim.round_time
     response = f"""Simulation completed:
  - Ran until time: {run_until}
- - Final simulation time: {sim.round_time}
+ - Final simulation time: {final_time}
 """
     return response
 
@@ -971,6 +1078,8 @@ def add_flux_monitor(
 
     # Validate plane size parameters based on dimension
     dimensions = _sim_context["dimensions"]
+    if dimensions is None:
+        return "Error: Call create_simulation_cell first"
     validation_errors = []
     if dimensions >= 2 and plane_size_y <= 0:
         validation_errors.append("- For 2D/3D simulation, plane_size_y must be > 0")
@@ -1015,14 +1124,17 @@ def add_flux_monitor(
     # Meep requires frequency parameters: fcen, df, nfreq
     # This sets up DFT flux calculation at nfreq points
     flux_id = sim.add_flux(fcen, df, nfreq, flux_region)
-    if "flux_monitors" not in _sim_context:
-        _sim_context["flux_monitors"] = {}
-    
-    monitor_name = f"flux_{flux_id}"
-    _sim_context["flux_monitors"][monitor_name] = flux_id
+    # Never expose the repr of Meep's in-memory DftFlux object as an ID. Tool
+    # results cross an LLM text boundary, so callers need a stable text handle
+    # which can be resolved back to the live object in this process.
+    monitor_number = _sim_context.setdefault("next_flux_monitor_id", 1)
+    monitor_name = f"flux_{monitor_number}"
+    _sim_context["next_flux_monitor_id"] = monitor_number + 1
+    _sim_context.setdefault("flux_monitors", {})[monitor_name] = flux_id
+    _sim_context["has_run"] = False
     
     response = f"""Added flux monitor:
-- Monitor ID: {flux_id}
+- Monitor ID: {monitor_name}
 - Center position: ({plane_center_x}, {plane_center_y}, {plane_center_z}) μm
 - Direction: {direction}
 - Plane size: y={plane_size_y}, z={plane_size_z}
@@ -1078,33 +1190,48 @@ def calculate_transmittance_reflectance(
             except ValueError:
                 return 0.0
         return float(val)
-    
+
     def to_int(val):
-        # If it's already a DftFlux object (from direct API call), just return it
-        # Check if it's not a basic type - it's likely already the flux object
-        if not isinstance(val, (str, int, float, type(None))):
-            return val
-        if val is None:
-            return None
         if isinstance(val, str):
-            # Check if this looks like a string representation of an object
-            if '<meep.' in val and 'object at' in val:
-                # This is just the repr string from LLM output - we can't use it directly
-                # but we expect the actual object is stored in our context
-                # Return None and the error will indicate this
-                return None
             try:
                 return int(val.strip())
             except ValueError:
                 return 100
-        if isinstance(val, float):
-            return int(val)
-        return val
+        return int(val)
     
-    incident_flux_id = to_int(incident_flux_id)
-    transmitted_flux_id = to_int(transmitted_flux_id)
+    def resolve_flux_monitor(value, role):
+        """Resolve an LLM-safe handle to the live Meep DftFlux object."""
+        monitors = _sim_context.get("flux_monitors", {})
+        if not isinstance(value, (str, int, float, type(None))):
+            return value, None
+        if value is None:
+            return None, f"Error: {role} flux monitor ID is missing"
+
+        handle = str(value).strip()
+        if handle in monitors:
+            return monitors[handle], None
+        # Be tolerant of an agent returning the full line "Monitor ID: flux_1".
+        for name, monitor in monitors.items():
+            if name in handle:
+                return monitor, None
+
+        available = ", ".join(monitors) if monitors else "none"
+        return None, (
+            f"Error: Unknown {role} flux monitor ID '{handle}'. "
+            f"Available monitor IDs: {available}. Add monitors after initializing "
+            "the simulation and pass the returned stable IDs."
+        )
+
+    incident_flux_id, error = resolve_flux_monitor(incident_flux_id, "incident")
+    if error:
+        return error
+    transmitted_flux_id, error = resolve_flux_monitor(transmitted_flux_id, "transmitted")
+    if error:
+        return error
     if reflected_flux_id is not None:
-        reflected_flux_id = to_int(reflected_flux_id)
+        reflected_flux_id, error = resolve_flux_monitor(reflected_flux_id, "reflected")
+        if error:
+            return error
     
     frequency_min = to_float(frequency_min)
     frequency_max = to_float(frequency_max)
@@ -1115,13 +1242,21 @@ def calculate_transmittance_reflectance(
     sim = _sim_context["sim"]
     if sim is None:
         return "Error: Simulation not initialized or run"
+    if not _sim_context.get("has_run", False):
+        return "Error: Run run_simulation_until_time before reading flux data"
     
     output_path = os.path.join(_sim_context["output_dir"], output_filename)
 
     # Get actual frequencies from Meep's flux monitor
-    frequencies = mp.get_flux_freqs(incident_flux_id)
-    incident_flux = mp.get_fluxes(incident_flux_id)
-    transmitted_flux = mp.get_fluxes(transmitted_flux_id)
+    try:
+        frequencies = mp.get_flux_freqs(incident_flux_id)
+        incident_flux = mp.get_fluxes(incident_flux_id)
+        transmitted_flux = mp.get_fluxes(transmitted_flux_id)
+        reflected_flux = (
+            mp.get_fluxes(reflected_flux_id) if reflected_flux_id is not None else None
+        )
+    except (AttributeError, TypeError, ValueError) as exc:
+        return f"Error: Unable to read flux monitor data: {exc}"
 
     # If frequencies is empty (older Meep versions or wrong flux id), fall back to manual linspace
     if len(frequencies) == 0:
@@ -1139,13 +1274,16 @@ def calculate_transmittance_reflectance(
     if len(transmitted_flux) != n_freqs and len(transmitted_flux) == 1:
         transmitted_flux = [transmitted_flux[0]] * n_freqs
 
-    for f, inc, trans in zip(frequencies, incident_flux, transmitted_flux):
+    if not frequencies or not incident_flux or not transmitted_flux:
+        return "Error: Flux monitors contain no data. Run the simulation after adding the monitors."
+
+    for index, (f, inc, trans) in enumerate(zip(frequencies, incident_flux, transmitted_flux)):
         t = abs(trans / inc) if inc != 0 else 0
         transmittance.append(t)
         r = 0.0
-        if reflected_flux_id is not None:
-            refl_flux = mp.get_fluxes(reflected_flux_id)[0]
-            r = abs(refl_flux / inc) if inc != 0 else 0
+        if reflected_flux is not None:
+            refl = reflected_flux[index] if index < len(reflected_flux) else reflected_flux[-1]
+            r = abs(refl / inc) if inc != 0 else 0
             reflectance.append(r)
         wavelength = 1.0 / f if f != 0 else 0.0
         res_lines.append(f"{f:.6f} {wavelength:.6f} {t:.6f} {r:.6f}")
@@ -1155,7 +1293,7 @@ def calculate_transmittance_reflectance(
         f.write("\n".join(res_lines))
     
     # Return summary
-    mid_idx = nfreq // 2
+    mid_idx = len(transmittance) // 2
     response = f"""Transmittance/reflectance calculation completed:
 - Frequency range: {frequency_min} to {frequency_max} ({nfreq} points)
 - Output saved to: {output_path}

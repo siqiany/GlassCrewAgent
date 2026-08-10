@@ -17,6 +17,8 @@ It depends on:
 
 import os
 import re
+import shlex
+import shutil
 import time
 import numpy as np
 from typing import Optional
@@ -36,6 +38,65 @@ def _call_tool(tool_func, *args, **kwargs):
             if hasattr(tool_func, attr):
                 return getattr(tool_func, attr)(*args, **kwargs)
         raise
+
+
+def _copy_required_output(source: str, destination: str, label: str) -> str:
+    """Validate and copy an inter-step VASP artifact without silent fallback."""
+    if not os.path.isfile(source) or os.path.getsize(source) == 0:
+        raise RuntimeError(f"{label} is missing or empty: {source}")
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    shutil.copy2(source, destination)
+    return destination
+
+
+def _validate_kpoints_per_atom(value: int) -> int:
+    """Validate pymatgen ``automatic_density``'s KPPRA argument.
+
+    The public argument retains its historical ``kpoints_density`` name for
+    compatibility, but it is *not* a reciprocal-space value in 1/Angstrom.
+    Rejecting tiny values is important because they otherwise silently create
+    a 1x1x1 mesh and can turn a semiconductor into an apparent metal.
+    """
+    if isinstance(value, bool):
+        raise ValueError("kpoints_density must be an integer KPPRA value, not a boolean")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("kpoints_density must be an integer KPPRA value") from exc
+    if not numeric.is_integer() or not 100 <= numeric <= 100000:
+        raise ValueError(
+            "kpoints_density is the pymatgen KPPRA (k-points per reciprocal atom), "
+            "not a value in 1/Angstrom; use an integer from 100 to 100000 "
+            "(recommended default: 1000)"
+        )
+    return int(numeric)
+
+
+def _band_structure_results(band_structure) -> dict:
+    """Extract band-edge data atomically, including a safe metal branch."""
+    is_metal = bool(band_structure.is_metal())
+    if is_metal:
+        return {
+            "band_gap": 0.0,
+            "is_metal": True,
+            "direct_gap": None,
+            "transition": None,
+            "warnings": ["VBM and CBM are undefined for a metallic band structure"],
+        }
+
+    gap_info = band_structure.get_band_gap()
+    vbm = band_structure.get_vbm().get("energy")
+    cbm = band_structure.get_cbm().get("energy")
+    if vbm is None or cbm is None:
+        raise ValueError("BandStructure did not provide finite VBM/CBM energies")
+    return {
+        "band_gap": float(gap_info["energy"]),
+        "is_metal": False,
+        "direct_gap": bool(gap_info.get("direct", False)),
+        "transition": gap_info.get("transition"),
+        "vbm": float(vbm),
+        "cbm": float(cbm),
+    }
 
 
 # =============================================================================
@@ -139,7 +200,7 @@ def read_poscar_from_file(file_path: str) -> str:
 def generate_vasp_input_from_structure(
     structure_file_path: str,
     calculation_type: str = "structure_relaxation",
-    kpoints_density: float = 0.5
+    kpoints_density: int = 1000
 ) -> str:
     """
     Generate complete set of VASP input files (INCAR, POSCAR, KPOINTS, POTCAR) from a pymatgen structure file.
@@ -151,7 +212,8 @@ def generate_vasp_input_from_structure(
             - "static": Static self-consistent calculation (for DOS/band properties)
             - "band": Band structure calculation
             - "dos": Density of states calculation
-        kpoints_density: k-point density in 1/Å (default 0.5, lower for larger cells)
+        kpoints_density: Legacy name for pymatgen KPPRA (k-points per reciprocal
+            atom), not 1/Å. Integer 100-100000; default 1000.
 
     Returns:
         Summary of generated input files
@@ -178,6 +240,7 @@ def generate_vasp_input_from_structure(
     os.makedirs(input_dir, exist_ok=True)
 
     try:
+        kpoints_density = _validate_kpoints_per_atom(kpoints_density)
         structure = Structure.from_file(structure_file_path)
 
         # Create kpoints object manually for maximum pymatgen compatibility
@@ -203,7 +266,7 @@ def generate_vasp_input_from_structure(
         summary = "Successfully generated VASP input files for " + calculation_type + ":\n\n"
         summary += "System: " + structure.composition.reduced_formula + "\n"
         summary += "Number of atoms: " + str(len(structure)) + "\n"
-        summary += "k-point density: " + str(kpoints_density) + " 1/Å\n"
+        summary += "k-point density (KPPRA): " + str(kpoints_density) + "\n"
         summary += "\nGenerated files:\n"
         for f in files:
             f_path = os.path.join(input_dir, f)
@@ -248,22 +311,59 @@ def generate_slurm_script(
     if api_mode is None:
         api_mode = os.environ.get("VASP_CONNECTION_MODE", "ssh") == "api"
 
-    vasp_module = os.environ.get("VASP_MODULE_NAME", "vasp-5.4.4-ioptcell_intelmpi2017_hdf5_libxc")
+    if not os.path.isdir(input_dir):
+        return f"Error: Input directory not found: {input_dir}"
+    if not partition or not re.fullmatch(r"[A-Za-z0-9_.-]+", partition):
+        return f"Error: Invalid Slurm partition: {partition!r}"
+    if nodes < 1 or tasks_per_node < 1:
+        return "Error: nodes and tasks_per_node must be positive integers"
+    vasp_module = os.environ.get("VASP_MODULE_NAME", "vasp-6.4.2-intelmpi2017_ioptcell")
+    if not re.fullmatch(r"[A-Za-z0-9_.+/-]+", vasp_module):
+        return f"Error: Invalid VASP_MODULE_NAME: {vasp_module!r}"
 
     if not job_name:
         job_name = "vasp_calculation"
 
-    # Get VASP installation path from environment variable
-    # Example: VASP_INSTALL_PATH=/public/home/scniv4a4go/apprepo/vasp/5.4.4-ioptcell_intelmpi2017_hdf5_libxc
-    vasp_path = os.environ.get("VASP_INSTALL_PATH", "")
+    # SCNet installs env.sh under the authenticated user's apprepo. Derive it
+    # from the loaded module so stale legacy VASP_INSTALL_PATH values cannot
+    # silently select a different VASP build.
+    vasp_dir = vasp_module[5:] if vasp_module.startswith("vasp-") else vasp_module
+    username = os.environ.get("SUPERCOMPUTING_USERNAME", "")
+    if not username:
+        return "Error: SUPERCOMPUTING_USERNAME is required to resolve the SCNet VASP env.sh path"
+    vasp_path = f"/public/home/{username}/apprepo/vasp/{vasp_dir}"
 
-    # If not set, try to construct from module name (fallback)
-    if not vasp_path:
-        vasp_dir = vasp_module.split(' ', 1)[-1] if ' ' in vasp_module else vasp_module
-        if vasp_dir.startswith('vasp-'):
-            vasp_dir = vasp_dir[5:]
-        username = os.environ.get("SUPERCOMPUTING_USERNAME", "") or os.environ.get("SCNET_API_USER", "")
-        vasp_path = f"/public/home/{username}/apprepo/vasp/{vasp_dir}"
+    incar_text = ""
+    kpoints_text = ""
+    try:
+        with open(os.path.join(input_dir, "INCAR"), encoding="utf-8", errors="replace") as handle:
+            incar_text = handle.read().replace("\r\n", "\n")
+        with open(os.path.join(input_dir, "KPOINTS"), encoding="utf-8", errors="replace") as handle:
+            kpoints_text = handle.read()
+    except OSError as exc:
+        return f"Error: Cannot inspect INCAR/KPOINTS: {exc}"
+    incar = {}
+    for line in incar_text.splitlines():
+        line = line.split("!", 1)[0].split("#", 1)[0].strip()
+        if "=" in line:
+            key, value = line.split("=", 1)
+            incar[key.strip().upper()] = value.strip()
+    total_tasks = nodes * tasks_per_node
+    for key in ("NCORE", "NPAR"):
+        if key in incar:
+            try:
+                value = int(incar[key])
+            except ValueError:
+                return f"Error: {key} must be an integer"
+            if value < 1 or total_tasks % value:
+                return f"Error: {key}={value} does not divide total MPI tasks {total_tasks}"
+    if "NCORE" in incar and "NPAR" in incar:
+        return "Error: INCAR must not set both NCORE and NPAR"
+    executable = "vasp_ncl" if incar.get("LNONCOLLINEAR", ".FALSE.").upper() in {"T", ".TRUE.", "TRUE"} else "vasp_std"
+    gamma_only = bool(re.search(r"(?m)^\s*1\s+1\s+1\s*$", kpoints_text))
+    spin_polarized = incar.get("ISPIN", "1").split()[0] == "2"
+    if gamma_only and not spin_polarized and executable == "vasp_std":
+        executable = "vasp_gam"
 
     # ---- common command block used by both modes ----
     common_commands = f"""echo "=== Job started at $(date) ==="
@@ -277,7 +377,12 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
-source {vasp_path}/scripts/env.sh
+env_script={shlex.quote(vasp_path + '/scripts/env.sh')}
+if [ ! -f "$env_script" ]; then
+    echo "ERROR: VASP environment script not found: $env_script"
+    exit 1
+fi
+source "$env_script"
 
 # Check input files
 for f in INCAR POSCAR POTCAR KPOINTS; do
@@ -295,7 +400,7 @@ ulimit -l unlimited
 ulimit -s unlimited
 
 echo "=== Running VASP with srun ==="
-srun --mpi=pmi2 vasp_std
+srun --mpi=pmi2 {executable}
 exit_code=$?
 
 echo "VASP finished with exit code: $exit_code"
@@ -348,10 +453,12 @@ def run_complete_vasp_calculation_from_mp(
     material_id: str,
     partition: str,
     calculation_type: str = "structure_relaxation",
-    kpoints_density: float = 0.5,
+    kpoints_density: int = 1000,
     nodes: int = 1,
     tasks_per_node: int = 32,
-    poll_interval: int = 60
+    poll_interval: int = 60,
+    max_wait_seconds: int = 86400,
+    submit: bool = False
 ) -> str:
     """
     End-to-end complete VASP calculation starting from Materials Project ID.
@@ -361,7 +468,8 @@ def run_complete_vasp_calculation_from_mp(
         material_id: Materials Project ID (e.g., 'mp-149')
         partition: Partition (queue) name to use
         calculation_type: Type of calculation (structure_relaxation, static, dos, band)
-        kpoints_density: k-point density in 1/Å
+        kpoints_density: Legacy name for pymatgen KPPRA (integer k-points per
+            reciprocal atom), not 1/Å. Default 1000; values below 100 are rejected.
         nodes: Number of nodes
         tasks_per_node: Tasks per node
         poll_interval: Seconds between status checks (default 60)
@@ -369,6 +477,10 @@ def run_complete_vasp_calculation_from_mp(
     Returns:
         Complete calculation summary with parsed results
     """
+    try:
+        kpoints_density = _validate_kpoints_per_atom(kpoints_density)
+    except ValueError as exc:
+        return f"Error: {exc}"
     start_time = datetime.now()
 
     # Step 1: Get structure from MP
@@ -414,6 +526,13 @@ def run_complete_vasp_calculation_from_mp(
     if "Error" in step3_result:
         return step3_result
 
+    if not submit:
+        return ("VASP dry-run prepared; no SSH, SFTP, or sbatch operation was performed.\n"
+                f"Material ID: {material_id}\nLocal directory: {job_dir}\nInput directory: {input_dir}\n"
+                f"Remote target plan: {os.environ.get('VASP_JOBS_REMOTE_DIR', '~/vasp_jobs')}\n"
+                "To upload and submit a potentially billable job, call again with submit=True.\n\n"
+                + step3_result)
+
     # Import platform tools for job submission and status checking
     from src.GlassCrewAgent.tools.vasp_platform import (
         submit_vasp_job,
@@ -451,7 +570,8 @@ def run_complete_vasp_calculation_from_mp(
     summary += f"\nWaiting for job completion...\n"
 
     # Polling loop
-    while True:
+    deadline = time.monotonic() + max_wait_seconds
+    while time.monotonic() < deadline:
         status_result = _call_tool(check_job_status, job_id)
         if "Error" in status_result:
             summary += f"\n{status_result}\n"
@@ -468,6 +588,8 @@ def run_complete_vasp_calculation_from_mp(
             status_line = status_result.split('\n')[0]
             summary += f"  {status_line} - checking again in {poll_interval}s...\n"
             time.sleep(poll_interval)
+    else:
+        return summary + f"\nTimed out after {max_wait_seconds}s; the job was not cancelled."
 
     # Step 6: Download results
     step6_result = _call_tool(download_vasp_results, job_id, job_dir, remote_job_dir)
@@ -540,7 +662,9 @@ def run_band_gap_calculation_from_mp(
     nodes: int = 1,
     tasks_per_node: int = 32,
     poll_interval: int = 30,
-    kpoints_density: float = 0.5
+    kpoints_density: int = 1000,
+    max_wait_seconds: int = 86400,
+    submit: bool = False
 ) -> str:
     """
     Run complete 3-step VASP band gap calculation from Materials Project.
@@ -556,11 +680,16 @@ def run_band_gap_calculation_from_mp(
         nodes: Number of nodes
         tasks_per_node: MPI tasks per node
         poll_interval: Seconds between status checks
-        kpoints_density: k-point density for relaxation/static steps
+        kpoints_density: Legacy name for pymatgen KPPRA (integer k-points per
+            reciprocal atom), not 1/Å. Default 1000; values below 100 are rejected.
 
     Returns:
         Complete summary including band gap value
     """
+    try:
+        kpoints_density = _validate_kpoints_per_atom(kpoints_density)
+    except ValueError as exc:
+        return f"Error: {exc} No SSH connection or job submission was attempted."
     start_time = datetime.now()
 
     # =========================================
@@ -620,6 +749,20 @@ def run_band_gap_calculation_from_mp(
     if "Error" in step2_slurm:
         return summary + step2_slurm
 
+    if not submit:
+        # Reserve all workflow directories without fabricating inter-step output files.
+        scf_dir = os.path.join(job_dir, "scf", "input")
+        band_dir = os.path.join(job_dir, "band", "input")
+        os.makedirs(scf_dir, exist_ok=True)
+        os.makedirs(band_dir, exist_ok=True)
+        return (summary + "\nVASP 3-step band-gap dry-run prepared; no SSH, SFTP, or sbatch "
+                "operation was performed.\n"
+                f"Relax directory: {relax_input_dir}\nSCF directory plan: {scf_dir}\n"
+                f"Band directory plan: {band_dir}\n"
+                "SCF inputs will be generated only from a successful, non-empty relax/CONTCAR; "
+                "band inputs will be generated only after a successful, non-empty SCF/CHGCAR.\n"
+                "Call again with submit=True only after explicit authorization.\n")
+
     from src.GlassCrewAgent.tools.vasp_platform import submit_vasp_job, check_job_status, download_vasp_results
 
     step2_submit = _call_tool(submit_vasp_job, relax_input_dir)
@@ -635,7 +778,8 @@ def run_band_gap_calculation_from_mp(
     summary += f"  Relaxation job submitted (Job ID: {job_id_relax})\n"
     summary += "  Waiting for relaxation to complete...\n"
 
-    while True:
+    deadline = time.monotonic() + max_wait_seconds
+    while time.monotonic() < deadline:
         status = _call_tool(check_job_status, job_id_relax)
         if "COMPLETED" in status:
             summary += "  ✓ Relaxation completed\n"
@@ -643,6 +787,8 @@ def run_band_gap_calculation_from_mp(
         elif "FAILED" in status or "CANCELLED" in status:
             return summary + f"  ✗ Relaxation {status}\n"
         time.sleep(poll_interval)
+    else:
+        return summary + f"  ✗ Relaxation monitoring timed out after {max_wait_seconds}s; job was not cancelled\n"
 
     # Download relaxation results
     _call_tool(download_vasp_results, job_id_relax, os.path.join(job_dir, "relax"), remote_dir_relax)
@@ -653,16 +799,19 @@ def run_band_gap_calculation_from_mp(
     summary += "\n--- Step 2/3: Static SCF Calculation ---\n"
 
     relaxed_poscar = os.path.join(job_dir, "relax", "output", "CONTCAR")
-    if not os.path.exists(relaxed_poscar):
-        relaxed_poscar = os.path.join(job_dir, "relax", "output", "POSCAR")  # Fallback
+    if not os.path.isfile(relaxed_poscar) or os.path.getsize(relaxed_poscar) == 0:
+        return summary + "  ✗ Relaxation CONTCAR is missing or empty; SCF was not started\n"
 
-    static_input_dir = os.path.join(job_dir, "static", "input")
+    static_input_dir = os.path.join(job_dir, "scf", "input")
     os.makedirs(static_input_dir, exist_ok=True)
 
     try:
         from pymatgen.io.vasp.sets import MPStaticSet
 
-        relaxed_structure = Structure.from_file(relaxed_poscar)
+        scf_poscar = _copy_required_output(
+            relaxed_poscar, os.path.join(static_input_dir, "POSCAR"), "Relaxation CONTCAR"
+        )
+        relaxed_structure = Structure.from_file(scf_poscar)
         kpoints = Kpoints.automatic_density(relaxed_structure, kpoints_density)
 
         vis = MPStaticSet(
@@ -695,7 +844,8 @@ def run_band_gap_calculation_from_mp(
     summary += f"  Static job submitted (Job ID: {job_id_static})\n"
     summary += "  Waiting for static calculation to complete...\n"
 
-    while True:
+    deadline = time.monotonic() + max_wait_seconds
+    while time.monotonic() < deadline:
         status = _call_tool(check_job_status, job_id_static)
         if "COMPLETED" in status:
             summary += "  ✓ Static SCF completed\n"
@@ -703,8 +853,10 @@ def run_band_gap_calculation_from_mp(
         elif "FAILED" in status or "CANCELLED" in status:
             return summary + f"  ✗ Static {status}\n"
         time.sleep(poll_interval)
+    else:
+        return summary + f"  ✗ SCF monitoring timed out after {max_wait_seconds}s; job was not cancelled\n"
 
-    _call_tool(download_vasp_results, job_id_static, os.path.join(job_dir, "static"), remote_dir_static)
+    _call_tool(download_vasp_results, job_id_static, os.path.join(job_dir, "scf"), remote_dir_static)
 
     # =========================================
     # Step 4: Band Structure Calculation
@@ -715,11 +867,14 @@ def run_band_gap_calculation_from_mp(
     os.makedirs(band_input_dir, exist_ok=True)
 
     # Copy CHGCAR from static calculation
-    chgcar_src = os.path.join(job_dir, "static", "output", "CHGCAR")
-    if os.path.exists(chgcar_src):
-        import shutil
-        shutil.copy(chgcar_src, os.path.join(band_input_dir, "CHGCAR"))
-        summary += "  Copied CHGCAR from static calculation\n"
+    chgcar_src = os.path.join(job_dir, "scf", "output", "CHGCAR")
+    if not os.path.isfile(chgcar_src) or os.path.getsize(chgcar_src) == 0:
+        return summary + "  ✗ SCF CHGCAR is missing or empty; band step was not started\n"
+    _copy_required_output(chgcar_src, os.path.join(band_input_dir, "CHGCAR"), "SCF CHGCAR")
+    summary += "  Copied CHGCAR from SCF calculation\n"
+    wavecar_src = os.path.join(job_dir, "scf", "output", "WAVECAR")
+    if os.path.isfile(wavecar_src) and os.path.getsize(wavecar_src) > 0:
+        shutil.copy2(wavecar_src, os.path.join(band_input_dir, "WAVECAR"))
 
     try:
         from pymatgen.symmetry.bandstructure import HighSymmKpath
@@ -768,7 +923,8 @@ def run_band_gap_calculation_from_mp(
     summary += f"  Band structure job submitted (Job ID: {job_id_band})\n"
     summary += "  Waiting for band calculation to complete...\n"
 
-    while True:
+    deadline = time.monotonic() + max_wait_seconds
+    while time.monotonic() < deadline:
         status = _call_tool(check_job_status, job_id_band)
         if "COMPLETED" in status:
             summary += "  ✓ Band structure completed\n"
@@ -776,6 +932,8 @@ def run_band_gap_calculation_from_mp(
         elif "FAILED" in status or "CANCELLED" in status:
             return summary + f"  ✗ Band {status}\n"
         time.sleep(poll_interval)
+    else:
+        return summary + f"  ✗ Band monitoring timed out after {max_wait_seconds}s; job was not cancelled\n"
 
     _call_tool(download_vasp_results, job_id_band, os.path.join(job_dir, "band"), remote_dir_band)
 
@@ -784,7 +942,7 @@ def run_band_gap_calculation_from_mp(
     # =========================================
     summary += "\n--- Band Gap Analysis ---\n"
 
-    static_vasprun_path = os.path.join(job_dir, "static", "output", "vasprun.xml")
+    static_vasprun_path = os.path.join(job_dir, "scf", "output", "vasprun.xml")
     eigenval_path = os.path.join(job_dir, "band", "output", "EIGENVAL")
     outcar_path = os.path.join(job_dir, "band", "output", "OUTCAR")
 
@@ -793,50 +951,36 @@ def run_band_gap_calculation_from_mp(
     # First parse OUTCAR for energy and Fermi level
     band_data = _parse_vasp_output_structured(outcar_path)
 
-    # Try to get band gap from static SCF vasprun.xml (most reliable)
-    band_gap = band_data.get('band_gap')
+    # A line-mode calculation must be interpreted as a BandStructure. Raw
+    # eigenvalue_band_properties/OUTCAR occupations can report a spurious tiny
+    # gap because line-mode k-point weights are not an SCF sampling mesh.
+    band_gap = None
+    band_vasprun_path = os.path.join(job_dir, "band", "output", "vasprun.xml")
+    if os.path.exists(band_vasprun_path):
+        try:
+            from pymatgen.io.vasp import Vasprun
+            vr = Vasprun(band_vasprun_path, parse_potcar_file=False)
+            bs = vr.get_band_structure(line_mode=True)
+            if bs:
+                parsed_band_data = _band_structure_results(bs)
+                band_data.update(parsed_band_data)
+                band_gap = parsed_band_data['band_gap']
+                summary += f"  Band gap from line-mode BandStructure: {band_gap:.4f} eV\n"
+        except Exception as e:
+            summary += f"  Note: BandStructure parsing failed: {str(e)[:100]}\n"
+
+    # Uniform-mesh SCF is the conservative fallback when line-mode parsing fails.
     if band_gap is None and os.path.exists(static_vasprun_path):
         try:
             from pymatgen.io.vasp import Vasprun
-            vr = Vasprun(static_vasprun_path)
-            bs = vr.get_band_structure()
-            if bs and not bs.is_metal():
-                bg_info = bs.get_band_gap()
-                band_gap = bg_info.get('energy', 0)
-                if band_gap and band_gap > 0:
-                    band_data['band_gap'] = float(band_gap)
-                    vbm_info = bs.get_vbm()
-                    cbm_info = bs.get_cbm()
-                    if vbm_info.get('energy') is not None:
-                        band_data['vbm'] = float(vbm_info['energy'])
-                    if cbm_info.get('energy') is not None:
-                        band_data['cbm'] = float(cbm_info['energy'])
-                    summary += f"  Band gap from static SCF: {band_gap:.4f} eV\n"
+            vr = Vasprun(static_vasprun_path, parse_potcar_file=False)
+            gap, cbm, vbm, direct = vr.eigenvalue_band_properties
+            band_gap = float(gap)
+            band_data.update({"band_gap": band_gap, "cbm": float(cbm), "vbm": float(vbm),
+                              "direct_gap": bool(direct), "is_metal": band_gap <= 0})
+            summary += f"  Band gap from uniform-mesh SCF fallback: {band_gap:.4f} eV\n"
         except Exception as e:
-            summary += f"  Note: Static band gap parsing failed: {str(e)[:50]}\n"
-
-    # Fallback: try to get band gap from non-SCF band structure vasprun.xml
-    if band_gap is None:
-        band_vasprun_path = os.path.join(job_dir, "band", "output", "vasprun.xml")
-        if os.path.exists(band_vasprun_path):
-            try:
-                from pymatgen.io.vasp import Vasprun
-                vr = Vasprun(band_vasprun_path)
-                bs = vr.get_band_structure()
-                if bs and not bs.is_metal():
-                    bg_info = bs.get_band_gap()
-                    band_gap = bg_info.get('energy', 0)
-                    if band_gap and band_gap > 0:
-                        band_data['band_gap'] = float(band_gap)
-                        vbm_info = bs.get_vbm()
-                        cbm_info = bs.get_cbm()
-                        if vbm_info.get('energy') is not None:
-                            band_data['vbm'] = float(vbm_info['energy'])
-                        if cbm_info.get('energy') is not None:
-                            band_data['cbm'] = float(cbm_info['energy'])
-                        summary += f"  Band gap from band structure: {band_gap:.4f} eV\n"
-            except Exception as e:
-                summary += f"  Note: Band structure parsing failed: {str(e)[:50]}\n"
+            summary += f"  Note: Static SCF band-gap parsing failed: {str(e)[:100]}\n"
 
     # Final summary
     end_time = datetime.now()
@@ -853,6 +997,10 @@ def run_band_gap_calculation_from_mp(
             summary += f"  Material classification: {'Insulator' if bg > 4 else 'Semiconductor'}\n"
         else:
             summary += f"  Material classification: Metal/Semi-metal\n"
+        if 'direct_gap' in band_data:
+            summary += f"  Gap type: {'direct' if band_data['direct_gap'] else 'indirect'}\n"
+        if band_data.get('transition'):
+            summary += f"  Transition: {band_data['transition']}\n"
     else:
         summary += "⚠ Band gap not available in calculation output\n"
 

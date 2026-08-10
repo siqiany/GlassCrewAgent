@@ -26,3 +26,23 @@ patent_figures/
 picture/
 发明专利交底书_*.md
 技术路线.md
+
+# Manuscript drafts and rendered documents (not for public repo)
+*.docx
+MatOptAgent_top_journal_workflow_v1.png
+paper/
+rendered_cvae_v3/
+figures/
+
+# Generated benchmark results
+benchmark_results/
+
+# Model weights / data caches
+/data/
+model/**/*.npz
+
+# Tool / runtime state
+.crewai_storage/
+.sisyphus/
+.skill-update/
+.nature-figure.json

@@ -45,6 +45,71 @@ def _get_matplotlib():
 # OUTCAR Parsing
 # =============================================================================
 
+def _resolve_outcar_path(path: str) -> str:
+    """Accept an OUTCAR, a step directory, or the common ``input/OUTCAR`` typo."""
+    normalized = os.path.abspath(os.path.expanduser(path))
+    candidates = [normalized]
+    if os.path.isdir(normalized):
+        candidates.extend([
+            os.path.join(normalized, "OUTCAR"),
+            os.path.join(normalized, "output", "OUTCAR"),
+        ])
+    elif os.path.basename(normalized) == "OUTCAR":
+        parent = os.path.dirname(normalized)
+        if os.path.basename(parent) == "input":
+            candidates.append(os.path.join(os.path.dirname(parent), "output", "OUTCAR"))
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return normalized
+
+
+def _resolve_vasp_output_dir(path: str) -> str:
+    """Resolve a downloaded workflow step directory to its output directory."""
+    normalized = os.path.abspath(os.path.expanduser(path))
+    nested_output = os.path.join(normalized, "output")
+    return nested_output if os.path.isdir(nested_output) else normalized
+
+
+def _line_mode_band_data(vasprun, output_dir: str) -> Optional[dict]:
+    """Return trustworthy line-mode band data, or ``None`` for uniform meshes."""
+    kpoints_path = os.path.join(output_dir, "KPOINTS")
+    if not os.path.isfile(kpoints_path):
+        return None
+    try:
+        header = open(kpoints_path, encoding="utf-8", errors="replace").read(512).lower()
+    except OSError:
+        return None
+    if "line-mode" not in header and "line_mode" not in header:
+        return None
+
+    band_structure = vasprun.get_band_structure(
+        kpoints_filename=kpoints_path, line_mode=True
+    )
+    is_metal = bool(band_structure.is_metal())
+    if is_metal:
+        return {
+            "band_gap": 0.0,
+            "is_metal": True,
+            "direct_gap": None,
+            "transition": None,
+            "band_gap_method": "line-mode BandStructure",
+        }
+    gap_info = band_structure.get_band_gap()
+    vbm = band_structure.get_vbm().get("energy")
+    cbm = band_structure.get_cbm().get("energy")
+    if vbm is None or cbm is None:
+        raise ValueError("Line-mode BandStructure did not provide finite VBM/CBM")
+    return {
+        "band_gap": float(gap_info["energy"]),
+        "vbm": float(vbm),
+        "cbm": float(cbm),
+        "direct_gap": bool(gap_info.get("direct", False)),
+        "transition": gap_info.get("transition"),
+        "is_metal": False,
+        "band_gap_method": "line-mode BandStructure",
+    }
+
 def _parse_vasp_output_structured(outcar_path: str) -> dict:
     """
     Internal function: Parse VASP OUTCAR and return structured dictionary.
@@ -53,16 +118,51 @@ def _parse_vasp_output_structured(outcar_path: str) -> dict:
         Dictionary with keys: final_energy, energy_per_atom, band_gap,
         fermi_level, max_force, avg_force, total_magnetization, n_ionic_steps
     """
+    if not os.path.exists(outcar_path):
+        return {"success": False, "partial": False, "missing_files": [outcar_path], "warnings": []}
+
+    result = {"success": False, "partial": False, "missing_files": [], "warnings": []}
+    vasprun_path = os.path.join(os.path.dirname(outcar_path), "vasprun.xml")
+    if os.path.isfile(vasprun_path) and os.path.getsize(vasprun_path) > 0:
+        try:
+            from pymatgen.io.vasp import Vasprun
+            vr = Vasprun(vasprun_path, parse_potcar_file=False)
+            result.update({
+                "final_energy": float(vr.final_energy),
+                "electronic_converged": bool(vr.converged_electronic),
+                "ionic_converged": bool(vr.converged_ionic),
+                "n_atoms": len(vr.final_structure),
+                "final_volume": float(vr.final_structure.volume),
+                "lattice_parameters": [float(x) for x in vr.final_structure.lattice.abc],
+            })
+            result["energy_per_atom"] = result["final_energy"] / result["n_atoms"]
+            if vr.ionic_steps:
+                result["n_ionic_steps"] = len(vr.ionic_steps)
+                final_forces = vr.ionic_steps[-1].get("forces")
+                if final_forces is not None and len(final_forces):
+                    force_norms = np.linalg.norm(np.asarray(final_forces, dtype=float), axis=1)
+                    result["max_force"] = float(np.max(force_norms))
+                    result["avg_force"] = float(np.mean(force_norms))
+            try:
+                gap, cbm, vbm, direct = vr.eigenvalue_band_properties
+                result.update({"band_gap": float(gap), "cbm": float(cbm), "vbm": float(vbm),
+                               "direct_gap": bool(direct), "is_metal": float(gap) <= 0})
+            except Exception as exc:
+                result["warnings"].append(f"Band data unavailable from vasprun.xml: {exc}")
+            try:
+                line_mode_data = _line_mode_band_data(vr, os.path.dirname(outcar_path))
+                if line_mode_data:
+                    result.update(line_mode_data)
+            except Exception as exc:
+                result["warnings"].append(f"Line-mode band data unavailable: {exc}")
+            result["success"] = True
+        except Exception as exc:
+            result["warnings"].append(f"vasprun.xml is missing data or truncated: {exc}")
+    else:
+        result["missing_files"].append(vasprun_path)
+
     try:
         from pymatgen.io.vasp import Outcar
-    except ImportError:
-        return {}
-
-    if not os.path.exists(outcar_path):
-        return {}
-
-    result = {}
-    try:
         outcar = Outcar(outcar_path)
 
         # Final energy
@@ -128,8 +228,31 @@ def _parse_vasp_output_structured(outcar_path: str) -> dict:
         except Exception:
             pass
 
-    except Exception:
-        pass
+    except Exception as exc:
+        result["warnings"].append(f"pymatgen OUTCAR parsing failed: {exc}")
+
+    # Conservative text fallback for partial/truncated outputs. Never invent values.
+    try:
+        text = open(outcar_path, encoding="utf-8", errors="replace").read()
+        matches = re.findall(r"free\s+energy\s+TOTEN\s*=\s*([-+0-9.Ee]+)", text)
+        if matches and "final_energy" not in result:
+            result["final_energy"] = float(matches[-1])
+        entropy = re.findall(r"energy\s+without\s+entropy\s*=\s*([-+0-9.Ee]+)", text)
+        if entropy:
+            result["energy_without_entropy"] = float(entropy[-1])
+        fermi = re.findall(r"E-fermi\s*:\s*([-+0-9.Ee]+)", text)
+        if fermi and "fermi_level" not in result:
+            result["fermi_level"] = float(fermi[-1])
+        result.setdefault("electronic_converged", "reached required accuracy" in text)
+        result.setdefault("ionic_converged", "reached required accuracy" in text)
+    except OSError as exc:
+        result["warnings"].append(f"Could not read OUTCAR text: {exc}")
+
+    numerical = any(key in result for key in ("final_energy", "energy_without_entropy", "fermi_level", "band_gap"))
+    result["success"] = bool(result["success"] or numerical)
+    result["partial"] = bool(result["success"] and (result["warnings"] or result["missing_files"]))
+    if not result["success"]:
+        result["warnings"].append("No trustworthy VASP result values could be parsed")
 
     return result
 
@@ -151,12 +274,15 @@ def parse_vasp_output(outcar_path: str) -> str:
     except ImportError as e:
         return f"Error: Required package not installed. Details: {str(e)}"
 
+    outcar_path = _resolve_outcar_path(outcar_path)
     if not os.path.exists(outcar_path):
         return f"Error: OUTCAR file not found: {outcar_path}"
 
     try:
         # Get structured data first
         data = _parse_vasp_output_structured(outcar_path)
+        if not data.get("success"):
+            return "Error: VASP output could not be parsed.\n" + json.dumps(data, indent=2, default=str)
 
         # Build human-readable summary
         summary = "VASP OUTCAR Parsing Results:\n\n"
@@ -814,7 +940,13 @@ def plot_band_dos_combined(
 
         # Parameter name is fig_size (with underscore), not figsize
         plotter = BSDOSPlotter(bs_projection=None, dos_projection=None, vb_energy_range=5, cb_energy_range=5, fig_size=(14, 10))
-        fig = plotter.get_plot(bs, dos)
+        plot_result = plotter.get_plot(bs, dos)
+        # pymatgen versions return either a Figure or ``(Figure, axes)``.
+        fig = plot_result[0] if isinstance(plot_result, tuple) else plot_result
+        if not hasattr(fig, "savefig") and hasattr(fig, "figure"):
+            fig = fig.figure
+        if not hasattr(fig, "savefig"):
+            raise TypeError("BSDOSPlotter did not return a matplotlib Figure")
         fig.savefig(output_png_path, dpi=150, bbox_inches='tight')
         plt.close(fig)
 
@@ -1238,6 +1370,10 @@ def plot_vasp_summary_plots(
     Returns:
         Summary of all plots generated
     """
+    # High-level workflows store downloaded files in <step>/output. Accept the
+    # step directory as well as that exact output directory.
+    vasp_output_dir = _resolve_vasp_output_dir(vasp_output_dir)
+
     # Create output directory
     current_file = os.path.abspath(__file__)
     tools_dir = os.path.dirname(current_file)

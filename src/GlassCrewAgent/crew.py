@@ -9,9 +9,21 @@ from crewai.agents.agent_builder.base_agent import BaseAgent
 
 load_dotenv()
 
+# CrewAI stores kickoff state in SQLite. Its platform default can resolve to an
+# unwritable user-data directory in containers/services, preventing the crew
+# from being constructed before any agent runs. Keep runtime state project-local.
+_project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_crewai_storage = os.path.join(_project_root, ".crewai_storage")
+os.makedirs(_crewai_storage, exist_ok=True)
+os.environ.setdefault("CREWAI_STORAGE_DIR", _crewai_storage)
+
 from src.GlassCrewAgent.tools.qdrant_search_tool import search_papers_in_qdrant
+from src.GlassCrewAgent.tools.photoelectric_process_kb_tool import (
+    search_photoelectric_process_knowledge,
+)
 
 from src.GlassCrewAgent.tools.VAE_tools import generate_glass_composition
+from src.GlassCrewAgent.tools.photoelectric_vae_tools import generate_photoelectric_detector_candidates
 
 from src.GlassCrewAgent.tools.MPtools import (
     get_structure_info,
@@ -118,6 +130,7 @@ class GlassCrew:
                 search_arxiv_papers_single,
                 search_arxiv_papers,
                 search_papers_in_qdrant,
+                search_photoelectric_process_knowledge,
                 read_local_pdf,
                 read_all_downloaded_pdfs
             ]
@@ -148,12 +161,23 @@ class GlassCrew:
             llm=llm,
             tools=[generate_glass_composition]
         )
+
+    @agent
+    def photoelectric_inverse_designer(self) -> Agent:
+        return Agent(
+            config=self.agents_config['photoelectric_inverse_designer'],
+            llm=llm,
+            tools=[generate_photoelectric_detector_candidates]
+        )
     
     @agent
     def fdtd_simulation_agent(self) -> Agent:
         return Agent(
             config=self.agents_config['fdtd_simulation_agent'],
             llm=llm,
+            # Meep tools share one in-memory simulation context. Returning a
+            # cached confirmation would skip the state transition itself.
+            cache=False,
             tools=[
                 create_simulation_cell,
                 add_block_geometry,
@@ -225,7 +249,7 @@ class GlassCrew:
                 plot_vasp_summary_plots,   # 一键绘图（包含 DOS + band structure + convergence）
             ]
         )
-    
+
     @task
     def glass_research_task(self) -> Task:
         task_config = self.tasks_config['glass_research_task']

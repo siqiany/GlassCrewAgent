@@ -1,0 +1,5 @@
+model,samples_before_coverage_filter,samples,train,validation,test
+oxide,28952,28892,20218,4305,4369
+halide,3719,3626,2539,509,578
+other,617,609,444,72,93
+oxide_halide_mixed,2876,2834,1980,408,446
